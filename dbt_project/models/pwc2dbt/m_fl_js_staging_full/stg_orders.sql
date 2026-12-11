@@ -33,9 +33,9 @@ exp_orders as (
 srt_orders as (
     -- sorted by order_id asc: row order only matters to stateful ports downstream
     select
-        exp_orders.order_id,
-        exp_orders.customer_id,
-        exp_orders.location_id,
+        left(exp_orders.order_id, 100) as order_id,
+        left(exp_orders.customer_id, 100) as customer_id,
+        left(exp_orders.location_id, 100) as location_id,
         exp_orders.ordered_at_day,
         exp_orders.subtotal,
         exp_orders.tax_paid,

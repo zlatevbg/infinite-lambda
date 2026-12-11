@@ -114,6 +114,7 @@ class Instance:
     ref: str
     transformation_type: str = ""  # e.g. Expression, Mapplet, Source Definition
     associated_sources: list[str] = field(default_factory=list)  # Source Qualifier only
+    attributes: dict[str, str] = field(default_factory=dict)  # e.g. a target's Pre SQL
 
 
 @dataclass
@@ -142,11 +143,24 @@ class Mapping:
 
 
 @dataclass
+class Session:
+    """A session runs one mapping. Its attributes (e.g. 'Parameter Filename') and the
+    per-instance overrides it sets (e.g. a Source Qualifier's 'Sql Query') can change
+    what the mapping produces."""
+
+    name: str
+    mapping: str
+    attributes: dict[str, str]
+    overrides: dict[str, dict[str, str]]  # instance name -> {attribute: value}
+
+
+@dataclass
 class Folder:
     name: str
     sources: dict[str, Table]
     targets: dict[str, Table]
     mappings: list[Mapping]
+    sessions: list[Session] = field(default_factory=list)
 
 
 def _int(value: str | None) -> int:
@@ -167,6 +181,27 @@ def _table(el: ET.Element, field_tag: str) -> Table:
             )
             for f in el.findall(field_tag)
         ],
+    )
+
+
+def _attributes(el: ET.Element, tag: str) -> dict[str, str]:
+    """Non-empty NAME/VALUE attribute children."""
+    return {
+        a.get("NAME"): a.get("VALUE") for a in el.findall(tag) if (a.get("VALUE") or "").strip()
+    }
+
+
+def _session(el: ET.Element) -> Session:
+    overrides: dict[str, dict[str, str]] = {}
+    # SESSTRANSFORMATIONINST carries a session's overrides of an instance's properties
+    for inst in el.iter("SESSTRANSFORMATIONINST"):
+        if attrs := _attributes(inst, "ATTRIBUTE"):
+            overrides.setdefault(inst.get("SINSTANCENAME"), {}).update(attrs)
+    return Session(
+        name=el.get("NAME"),
+        mapping=el.get("MAPPINGNAME"),
+        attributes=_attributes(el, "ATTRIBUTE"),
+        overrides=overrides,
     )
 
 
@@ -210,6 +245,7 @@ def _mapping(el: ET.Element, shared: dict[str, Transformation]) -> Mapping:
             ref=i.get("TRANSFORMATION_NAME"),
             transformation_type=i.get("TRANSFORMATION_TYPE", ""),
             associated_sources=[a.get("NAME") for a in i.findall("ASSOCIATED_SOURCE_INSTANCE")],
+            attributes=_attributes(i, "TABLEATTRIBUTE"),
         )
         for i in el.findall("INSTANCE")
     }
@@ -283,6 +319,8 @@ def parse(path: str) -> list[Folder]:
             mappings=[
                 _mapping(m, defs[f.get("NAME")]["transformations"]) for m in f.findall("MAPPING")
             ],
+            # reusable sessions sit in the folder, non-reusable ones inside a workflow
+            sessions=[_session(s) for s in f.iter("SESSION")],
         )
         for f in elements
     ]

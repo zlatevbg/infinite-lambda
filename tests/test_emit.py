@@ -282,6 +282,24 @@ def test_aggregator_mixing_aggregate_and_ungrouped_port_is_todo(tmp_path):
     assert has_issue(model, TODO, "AGG", "OUT mixes aggregates")
 
 
+def test_aggregator_without_group_by_returns_no_row_for_no_input(tmp_path):
+    # PowerCenter outputs the last row received; SQL would give one row, COUNT = 0
+    m = (
+        Mapping()
+        .source("RAW", V=NUM)
+        .target("T", N=NUM)
+        .t(
+            "AGG",
+            "Aggregator",
+            [_port("V", "INPUT", "decimal"), _port("N", "OUTPUT", "decimal", expr="COUNT(V)")],
+        )
+        .connect("SQ_RAW.V -> AGG.V", "AGG.N -> T.N")
+    )
+    model = generate(tmp_path, m)["t"]
+    assert run(m, model, raw=[]) == []
+    assert [float(n) for (n,) in run(m, model, raw=[("1",), ("2",)])] == [2]
+
+
 def _router_mapping(connect_default):
     groups = (
         '<GROUP NAME="INPUT" TYPE="INPUT"/>'
@@ -407,19 +425,69 @@ def test_mapplet_instance_is_todo_not_a_crash(tmp_path):
     assert has_issue(model, TODO, "MPLT", "transformation type 'Mapplet' is not supported")
 
 
-def test_source_that_another_mapping_writes_becomes_ref(tmp_path):
+def _folder(tmp_path, *mappings):
+    """One folder with several mappings (renamed m_1, m_2, ...) and all their definitions."""
+    xmls = [m.xml() for m in mappings]
+    bodies = [
+        re.search(r"<MAPPING .*</MAPPING>", x).group(0).replace("m_T", f"m_{n}")
+        for n, x in enumerate(xmls, 1)
+    ]
+    definitions = {
+        d for x in xmls for d in re.findall(r"<(?:SOURCE|TARGET) .*?</(?:SOURCE|TARGET)>", x)
+    }
+    xml = (
+        '<POWERMART><REPOSITORY NAME="R"><FOLDER NAME="F">'
+        + "".join(sorted(definitions))
+        + "".join(bodies)
+        + "</FOLDER></REPOSITORY></POWERMART>"
+    )
+    return _convert(tmp_path, xml)
+
+
+def _reader():
+    return Mapping().source("STG", ID=STR).target("T", ID=STR).connect("SQ_STG.ID -> T.ID")
+
+
+def _with_target_attribute(m, instance, attr):
+    xml = m.xml
+    target = f'<INSTANCE NAME="{instance}" TRANSFORMATION_NAME="STG" TYPE="TARGET"'
+    m.xml = lambda: xml().replace(target + "/>", f"{target}>{attr}</INSTANCE>")
+    return m
+
+
+@pytest.mark.parametrize(
+    "pre_sql, linked, by_name_only",
+    [
+        (None, True, True),  # target schema unknown: linked by name, with a warning
+        ("TRUNCATE TABLE RAW.STG", True, False),  # same schema as the reader's source
+        ("TRUNCATE TABLE DW.STG", False, False),  # DW.STG is not the RAW.STG being read
+    ],
+)
+def test_reader_is_linked_to_the_writer_only_when_schema_and_name_match(
+    tmp_path, pre_sql, linked, by_name_only
+):
     writer = Mapping().source("RAW", ID=STR).target("STG", ID=STR).connect("SQ_RAW.ID -> STG.ID")
-    reader = Mapping().source("STG", ID=STR).target("T", ID=STR).connect("SQ_STG.ID -> T.ID")
-    # one folder, two mappings: the reader's MAPPING element added to the writer's export
-    body = re.search(r"<MAPPING .*</MAPPING>", reader.xml()).group(0).replace("m_T", "m_READ")
-    xml = writer.xml().replace("</MAPPING>", "</MAPPING>" + body, 1)
-    definitions = _table("SOURCE", "STG", {"ID": STR}) + _table("TARGET", "T", {"ID": STR})
-    xml = xml.replace("<MAPPING", definitions + "<MAPPING", 1)
-    path = tmp_path / "m.xml"
-    path.write_text(xml)
-    (folder,) = parse(str(path))
-    models = {m.name: m for m in build_models(folder)}
-    assert "{{ ref('stg') }}" in models["t"].sql and "source(" not in models["t"].sql
+    if pre_sql:
+        _with_target_attribute(writer, "STG", f'<TABLEATTRIBUTE NAME="Pre SQL" VALUE="{pre_sql}"/>')
+    model = _folder(tmp_path, writer, _reader())["t"]
+    assert ("{{ ref('stg') }}" in model.sql) == linked
+    assert ("{{ source('raw', 'stg') }}" in model.sql) == (not linked)
+    assert (
+        has_issue(model, WARNING, "SQ_STG", "linked to model stg by table name only")
+        == by_name_only
+    )
+
+
+def test_table_written_by_two_models_is_todo_for_its_reader(tmp_path):
+    writer = (
+        Mapping()
+        .source("RAW", ID=STR)
+        .target("STG", "STG_A", ID=STR)
+        .target("STG", "STG_B", ID=STR)
+    )
+    writer.connect("SQ_RAW.ID -> STG_A.ID", "SQ_RAW.ID -> STG_B.ID")
+    model = _folder(tmp_path, writer, _reader())["t"]
+    assert has_issue(model, TODO, "SQ_STG", "STG is written by 2 models (stg, stg__stg_b)")
 
 
 def test_table_the_same_mapping_reads_and_writes_stays_a_source(tmp_path):
@@ -458,6 +526,127 @@ def test_source_qualifier_without_an_associated_source_is_todo_not_a_crash(tmp_p
     (model,) = build_models(folder)
     assert run(m, model, raw=[("a",)]) == [(None,)]
     assert has_issue(model, TODO, "SQ_RAW", "reads 0 sources")
+
+
+def _convert(tmp_path, xml):
+    path = tmp_path / "m.xml"
+    path.write_text(xml)
+    (folder,) = parse(str(path))
+    return {m.name: m for m in build_models(folder)}
+
+
+def _with_session(m, attributes="", instances="", target_attributes=""):
+    """The mapping's export plus a session running it (and attributes on target T)."""
+    session = f'<SESSION NAME="s_T" MAPPINGNAME="m_T">{attributes}{instances}</SESSION></FOLDER>'
+    target = '<INSTANCE NAME="T" TRANSFORMATION_NAME="T" TYPE="TARGET"'
+    xml = m.xml().replace("</FOLDER>", session)
+    return xml.replace(target + "/>", f"{target}>{target_attributes}</INSTANCE>")
+
+
+def _attr(name, value, tag="ATTRIBUTE"):
+    return f'<{tag} NAME="{name}" VALUE="{_esc(value)}"/>'
+
+
+def test_session_sql_override_is_todo(tmp_path):
+    override = f'<SESSTRANSFORMATIONINST SINSTANCENAME="SQ_RAW">{_attr("Sql Query", "select 1")}'
+    xml = _with_session(_simple_mapping(), instances=override + "</SESSTRANSFORMATIONINST>")
+    model = _convert(tmp_path, xml)["t"]
+    assert has_issue(model, TODO, "SQ_RAW", "session s_T sets Sql Query 'select 1'")
+
+
+def test_session_schema_prefix_is_only_a_warning(tmp_path):
+    prefix = _attr("Table Name Prefix", "$$TRG_SCHEMA")
+    xml = _with_session(
+        _simple_mapping(),
+        instances=f'<SESSTRANSFORMATIONINST SINSTANCENAME="T">{prefix}</SESSTRANSFORMATIONINST>',
+    )
+    model = _convert(tmp_path, xml)["t"]
+    assert model.todos == 0
+    assert has_issue(model, WARNING, "T", "Table Name Prefix '$$TRG_SCHEMA': dbt picks the schema")
+
+
+@pytest.mark.parametrize(
+    "pre_sql, todo",
+    [("TRUNCATE TABLE STG.T", False), ("truncate table t;", False), ("DELETE FROM T", True)],
+)
+def test_target_pre_sql_other_than_truncating_the_target_is_todo(tmp_path, pre_sql, todo):
+    xml = _with_session(
+        _simple_mapping(), target_attributes=_attr("Pre SQL", pre_sql, "TABLEATTRIBUTE")
+    )
+    model = _convert(tmp_path, xml)["t"]
+    assert has_issue(model, TODO, "T", "the mapping sets Pre SQL") == todo
+
+
+def test_session_that_does_not_insert_rows_is_todo(tmp_path):
+    xml = _with_session(_simple_mapping(), attributes=_attr("Treat source rows as", "Update"))
+    assert has_issue(_convert(tmp_path, xml)["t"], TODO, "s_T", "rows are treated as 'Update'")
+
+
+def test_parameter_file_is_reported_on_models_that_use_parameters(tmp_path):
+    m = (
+        Mapping()
+        .source("RAW", ID=STR)
+        .target("T", ID=STR, LIMIT=NUM)
+        .t("EXP", "Expression", [_port("ID"), _port("LIMIT", "OUTPUT", "integer", "$$LIMIT")])
+        .connect("SQ_RAW.ID -> EXP.ID", "EXP.ID -> T.ID", "EXP.LIMIT -> T.LIMIT")
+    )
+    param = '<MAPPINGVARIABLE NAME="$$LIMIT" DATATYPE="integer" DEFAULTVALUE="5"/></MAPPING>'
+    session_file = _attr("Parameter Filename", "/infa/params.txt")
+    with_params = _with_session(m, attributes=session_file).replace("</MAPPING>", param)
+    assert has_issue(_convert(tmp_path, with_params)["t"], WARNING, "s_T", "/infa/params.txt")
+
+    without_params = _with_session(_simple_mapping(), attributes=session_file)
+    assert _convert(tmp_path, without_params)["t"].issues == []
+
+
+def _simple_mapping():
+    return Mapping().source("RAW", ID=STR).target("T", ID=STR).connect("SQ_RAW.ID -> T.ID")
+
+
+def _two_expressions(first, second, target=("varchar2", 50, 0)):
+    """SQ -> E1(first ports) -> E2(second ports) -> T(S); every step names its port S."""
+    return (
+        Mapping()
+        .source("RAW", S=("varchar2", 50, 0))
+        .target("T", S=target)
+        .t("E1", "Expression", first)
+        .t("E2", "Expression", second)
+        .connect("SQ_RAW.S -> E1.S", "E1.OUT -> E2.S", "E2.S -> T.S")
+    )
+
+
+def test_string_is_truncated_to_the_precision_of_the_next_port(tmp_path):
+    # PowerCenter silently cuts a string passed into a narrower port (KB 625315)
+    m = _two_expressions(
+        [_port("S", "INPUT", PRECISION="50"), _port("OUT", "OUTPUT", expr="S", PRECISION="50")],
+        [_port("S", PRECISION="5")],
+    )
+    assert run(m, generate(tmp_path, m)["t"], raw=[("abcdefghij",)]) == [("abcde",)]
+
+
+def test_computed_string_longer_than_its_port_is_cut_by_the_next_step(tmp_path):
+    m = _two_expressions(
+        [_port("S", "INPUT", PRECISION="50"), _port("OUT", "OUTPUT", expr="S || S", PRECISION="3")],
+        [_port("S", PRECISION="3")],
+    )
+    assert run(m, generate(tmp_path, m)["t"], raw=[("ab",)]) == [("aba",)]
+
+
+def test_no_truncation_within_one_expression(tmp_path):
+    # input string(50) -> output string(5) of the same Expression keeps the value; only
+    # the next step's port would cut it, and here the next step is as wide as the source
+    m = (
+        Mapping()
+        .source("RAW", S=("varchar2", 50, 0))
+        .target("T", S=("varchar2", 50, 0))
+        .t(
+            "E1",
+            "Expression",
+            [_port("S", "INPUT", PRECISION="50"), _port("OUT", "OUTPUT", expr="S", PRECISION="5")],
+        )
+        .connect("SQ_RAW.S -> E1.S", "E1.OUT -> T.S")
+    )
+    assert run(m, generate(tmp_path, m)["t"], raw=[("abcdefghij",)]) == [("abcdefghij",)]
 
 
 def test_unsupported_transformation_is_todo_but_still_runs(tmp_path):
@@ -591,6 +780,63 @@ def test_counter_over_tied_sort_keys_numbers_each_group_once(tmp_path):
     for c, _, s in run(m, model, raw=rows):
         seqs.setdefault(c, []).append(int(s))
     assert {c: sorted(v) for c, v in seqs.items()} == {c: list(range(1, 1001)) for c in seqs}
+
+
+def test_running_sum_adds_a_port_and_restarts_per_key(tmp_path):
+    m = _sequence_mapping(
+        [("v_SEQ", "integer", "IIF(v_PREV = C, v_SEQ + O, O)"), ("v_PREV", "string", "C")],
+        o_type=NUM,
+    )
+    model = generate(tmp_path, m)["t"]
+    # sorted: a1 a2 | b3 b4 b5
+    assert [s for _, _, s in _seq(m, model)] == [1, 3, 3, 7, 12]
+
+
+def test_running_sum_stays_null_after_a_null_step_until_the_next_restart(tmp_path):
+    # v + NULL is NULL in PowerCenter, and every later v + O builds on it; sum() skips NULLs
+    m = _sequence_mapping(
+        [("v_SEQ", "integer", "IIF(v_PREV = C, v_SEQ + O, O)"), ("v_PREV", "string", "C")],
+        o_type=NUM,
+    )
+    model = generate(tmp_path, m)["t"]
+    rows = run(m, model, raw=[("a", "3"), ("a", None), ("a", "1"), ("b", "4"), ("a", "5")])
+    # sorted (NULLs last): a1 a3 a5 aNULL | b4
+    assert [s for *_, s in rows] == [1, 4, 9, None, 4]
+
+
+def test_carry_forward_keeps_the_last_assigned_value(tmp_path):
+    m = _sequence_mapping([("v_SEQ", "string", "IIF(C = 'b', v_SEQ, O)")])
+    model = generate(tmp_path, m)["t"]
+    # sorted: a1 a2 assign, b3 b4 b5 keep 2
+    assert [s for _, _, s in _seq(m, model)] == [1, 2, 2, 2, 2]
+
+
+def test_carry_forward_carries_an_assigned_null(tmp_path):
+    # last_value(... ignore nulls) would wrongly carry 1 past the NULL
+    m = _sequence_mapping([("v_SEQ", "string", "IIF(C = 'a', O, v_SEQ)")])
+    model = generate(tmp_path, m)["t"]
+    rows = run(m, model, raw=[("a", None), ("b", "3"), ("a", "1")])
+    # sorted (NULLs last): a1, aNULL assign; b3 keeps NULL
+    assert [s for *_, s in rows] == [1, None, None]
+
+
+def test_variable_chain_computes_each_variable_once(tmp_path):
+    ports = [_port("V", "INPUT", "decimal"), _port("v_0", "LOCAL VARIABLE", "decimal", expr="V")]
+    ports += [
+        _port(f"v_{i}", "LOCAL VARIABLE", "decimal", expr=f"v_{i - 1} + v_{i - 1}")
+        for i in range(1, 13)
+    ]
+    ports.append(_port("OUT", "OUTPUT", "decimal", expr="v_12"))
+    m = (
+        Mapping()
+        .source("RAW", V=NUM)
+        .target("T", OUT=NUM)
+        .t("EXP", "Expression", ports)
+        .connect("SQ_RAW.V -> EXP.V", "EXP.OUT -> T.OUT")
+    )
+    model = generate(tmp_path, m)["t"]
+    assert model.sql.count("raw.v") < 5  # pasted, v_12 repeats it 2**12 times
+    assert [float(o) for (o,) in run(m, model, raw=[("1",)])] == [2**12]
 
 
 def test_previous_row_logic_without_a_sorter_is_todo(tmp_path):

@@ -1,13 +1,16 @@
 PYTHON ?= python3
 PY := .venv/bin/python
 
-.PHONY: setup reference convert build diff corrected test lint
+.PHONY: setup reference convert build diff corrected test lint check
 
 setup:  ## create the venv and install pinned dependencies
 	$(PYTHON) -m venv .venv
 	.venv/bin/pip install -q -r requirements.txt
 
 reference:  ## clone jaffle-shop, copy raw CSVs as seeds, build the reference DuckDB
+	./scripts/fetch_reference.sh
+
+.work/reference.duckdb:
 	./scripts/fetch_reference.sh
 
 convert:  ## regenerate dbt_project/models from the PowerCenter export
@@ -31,3 +34,6 @@ test:
 lint:
 	.venv/bin/ruff check pwc2dbt tests scripts
 	.venv/bin/ruff format --check pwc2dbt tests scripts
+
+# Everything the reference tests read, rebuilt from the current code, then all tests.
+check: .work/reference.duckdb convert build diff corrected test lint  ## the full verification

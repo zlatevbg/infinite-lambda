@@ -168,6 +168,22 @@ jnr_add_supplies as (
         on jnr_add_locations.product_id = agg_supplies_by_product.product_id
 ),
 
+exp_item_calculations__vars as (
+    select
+        jnr_add_supplies.*,
+        case when jnr_add_supplies.tax_rate is null then 0 else jnr_add_supplies.tax_rate end as __v_v_tax_rate_cl,
+        case when jnr_add_supplies.supply_cost_per_product is null then 0 else jnr_add_supplies.supply_cost_per_product end as __v_v_supply_cost_cl,
+        case when jnr_add_supplies.has_perishable_supply is null then 0 else jnr_add_supplies.has_perishable_supply end as __v_v_has_perishable_cl
+    from jnr_add_supplies
+),
+
+exp_item_calculations__vars1 as (
+    select
+        jnr_add_supplies.*,
+        case when jnr_add_supplies.product_price = 0 then 0 else (jnr_add_supplies.product_price - jnr_add_supplies.__v_v_supply_cost_cl) / jnr_add_supplies.product_price end as __v_v_margin_calc
+    from exp_item_calculations__vars as jnr_add_supplies
+),
+
 exp_item_calculations as (
     select
         jnr_add_supplies.order_item_id,
@@ -185,13 +201,13 @@ exp_item_calculations as (
         case when jnr_add_supplies.location_name is null then 'Unknown' else jnr_add_supplies.location_name end as location_name,
         case when jnr_add_supplies.region is null then 'Unknown' else jnr_add_supplies.region end as region,
         jnr_add_supplies.product_price as item_revenue,
-        (case when jnr_add_supplies.supply_cost_per_product is null then 0 else jnr_add_supplies.supply_cost_per_product end) as item_cogs,
-        jnr_add_supplies.product_price - (case when jnr_add_supplies.supply_cost_per_product is null then 0 else jnr_add_supplies.supply_cost_per_product end) as item_gross_profit,
-        (case when jnr_add_supplies.product_price = 0 then 0 else (jnr_add_supplies.product_price - (case when jnr_add_supplies.supply_cost_per_product is null then 0 else jnr_add_supplies.supply_cost_per_product end)) / jnr_add_supplies.product_price end) as item_gross_margin_pct,
-        jnr_add_supplies.product_price * (case when jnr_add_supplies.tax_rate is null then 0 else jnr_add_supplies.tax_rate end) as item_tax_estimate,
-        jnr_add_supplies.product_price + (jnr_add_supplies.product_price * (case when jnr_add_supplies.tax_rate is null then 0 else jnr_add_supplies.tax_rate end)) as item_total_estimate,
-        (case when jnr_add_supplies.has_perishable_supply is null then 0 else jnr_add_supplies.has_perishable_supply end) as has_perishable_supply
-    from jnr_add_supplies
+        jnr_add_supplies.__v_v_supply_cost_cl as item_cogs,
+        jnr_add_supplies.product_price - jnr_add_supplies.__v_v_supply_cost_cl as item_gross_profit,
+        jnr_add_supplies.__v_v_margin_calc as item_gross_margin_pct,
+        jnr_add_supplies.product_price * jnr_add_supplies.__v_v_tax_rate_cl as item_tax_estimate,
+        jnr_add_supplies.product_price + (jnr_add_supplies.product_price * jnr_add_supplies.__v_v_tax_rate_cl) as item_total_estimate,
+        jnr_add_supplies.__v_v_has_perishable_cl as has_perishable_supply
+    from exp_item_calculations__vars1 as jnr_add_supplies
 ),
 
 srt_order_id as (

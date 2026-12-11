@@ -23,7 +23,6 @@ from .expr import (
     Call,
     ExprError,
     Issue,
-    Lit,
     Node,
     Ref,
     Translator,
@@ -33,7 +32,16 @@ from .expr import (
     type_family,
     walk,
 )
-from .model import INPUT, SOURCE_INSTANCE, Folder, Mapping, Port, Table, Transformation
+from .model import (
+    INPUT,
+    SOURCE_INSTANCE,
+    Folder,
+    Mapping,
+    Port,
+    Session,
+    Table,
+    Transformation,
+)
 
 SOURCE_QUALIFIER = "Source Qualifier"
 EXPRESSION = "Expression"
@@ -59,6 +67,17 @@ JOIN_TYPES = {
 }
 # Source Qualifier properties that change the generated query; none are translated.
 SQ_OVERRIDES = ("Sql Query", "User Defined Join", "Source Filter", "Pre SQL", "Post SQL")
+# Instance properties a session (or a target instance in the mapping) can override.
+RESULT_OVERRIDES = {
+    *SQ_OVERRIDES,
+    "Select Distinct",
+    "Source Table Name",
+    "Target Table Name",
+    "Update Override",
+}
+SCHEMA_OVERRIDES = {"Owner Name", "Table Name Prefix"}  # where, not what: a dbt schema concern
+PARAMETER_FILE = "Parameter Filename"
+INSERT_ROWS = "Insert"
 
 # DuckDB reserved keywords (duckdb_keywords() where keyword_category = 'reserved').
 RESERVED = set(
@@ -119,29 +138,49 @@ class Model:
         return sum(i.kind == TODO for i in self.issues)
 
 
-class _Counter(NamedTuple):
-    """IIF(cond, v + step, init), the running-counter variable pattern."""
+class _Running(NamedTuple):
+    """IIF(cond, v [+ step], init) or IIF(cond, init, v [+ step]): keep (adding step) on
+    one branch, restart at init on the other. Covers counters (step 1), running sums
+    (step a port) and carry-forward (no step)."""
 
     cond: Node
-    step: str
+    step: Node | None
     init: Node
+    keeps_on_true: bool
 
 
-def _match_counter(node: Node | None, variable: str) -> _Counter | None:
+def _match_running(node: Node | None, variable: str) -> _Running | None:
+    def kept(n: Node) -> tuple[bool, Node | None]:
+        match n:
+            case Ref(me) if me == variable:
+                return True, None
+            case Binary("+", Ref(me), step) | Binary("+", step, Ref(me)) if me == variable:
+                return True, step
+        return False, None
+
     match node:
-        case Call("IIF", (cond, Binary("+", Ref(me), Lit(step)), init)) if me == variable:
-            return _Counter(cond, step, init)
+        case Call("IIF", (cond, then, other)):
+            for keep, init, on_true in ((then, other, True), (other, then, False)):
+                ok, step = kept(keep)
+                if ok:
+                    return _Running(cond, step, init, on_true)
     return None
 
 
 class _TargetBuilder:
     def __init__(
-        self, folder: Folder, mapping: Mapping, target: str, producers: dict[str, set[str]]
+        self,
+        folder: Folder,
+        mapping: Mapping,
+        target: str,
+        writers: dict[str, list[Written]],
+        sessions: list[Session],
     ):
         self.folder = folder
         self.m = mapping
+        self.sessions = sessions
         self.target = target
-        self.producers = producers  # table name -> mappings writing it
+        self.writers = writers  # table name -> the models writing it
         self.issues: list[Issue] = []
         self.params = {k: (v.datatype, v.default) for k, v in mapping.variables.items()}
         self.order = self._topological(target)
@@ -194,7 +233,26 @@ class _TargetBuilder:
         if feed is None:
             return None
         up, up_field = feed
-        return f"{self.cte(up, up_field)}.{ident(up_field)}"
+        value = f"{self.cte(up, up_field)}.{ident(up_field)}"
+        width = self.truncation(instance, port, up, up_field)
+        return value if width is None else f"left({value}, {width})"
+
+    def truncation(self, instance: str, port: str, up: str, up_field: str) -> int | None:
+        """PowerCenter silently truncates a string to the precision of the port it is
+        passed into (not within one transformation, and not at a target, where the
+        database decides). Returns the width to cut to, or None when nothing can be cut:
+        the upstream port is no wider and only passes its input through."""
+        receiving = _port_named(self.m.transformations.get(instance), port)
+        sending = _port_named(self.m.transformations.get(up), up_field)
+        if receiving is None or sending is None or not receiving.precision:
+            return None
+        if type_family(receiving.datatype) != STRING:
+            return None
+        node = _parse_or_none(sending.expression)
+        computed = not sending.is_input and node != Ref(sending.name.upper())
+        if sending.precision > receiving.precision or computed:
+            return receiving.precision
+        return None
 
     def upstream(self, instance: str, ports: list[str]) -> list[str]:
         """CTEs feeding the given input ports, in first-seen order."""
@@ -248,14 +306,49 @@ class _TargetBuilder:
             ctes.extend(self.emit(name, t))
         table = _definition(self.folder.targets, self.m.instances[self.target].ref, "target")
         final = self.target_select(table)
+        self.runtime_settings(table)
+        body = ",\n\n".join(f"{name} as (\n{_indent(sql)}\n)" for name, sql in ctes)
+        if "{{ var(" in body + final:
+            for s in self.sessions:
+                if s.attributes.get(PARAMETER_FILE):
+                    self.issue(
+                        s.name,
+                        f"$$ parameter values come from {s.attributes[PARAMETER_FILE]} at run"
+                        " time; this model uses the mapping's defaults (dbt vars)",
+                    )
         header = [
             f"-- Generated by pwc2dbt from mapping {self.m.name}, target {table.name}."
             " Do not edit by hand.",
             *(f"-- {i}" for i in self.issues),
         ]
-        body = ",\n\n".join(f"{name} as (\n{_indent(sql)}\n)" for name, sql in ctes)
         sql = "\n".join(header) + "\n\nwith\n\n" + body + "\n\n" + final + "\n"
         return Model(table.name.lower(), self.m.name, table.name, sql, self.issues)
+
+    def runtime_settings(self, table: Table) -> None:
+        """Target properties set in the mapping, and the session's overrides and load mode:
+        anything that changes the result but is not part of the transformation graph."""
+        target = self.m.instances[self.target]
+        self.overrides(self.target, target.attributes, table.name, "the mapping")
+        for s in self.sessions:
+            for instance, attrs in s.overrides.items():
+                if instance in self.order:
+                    target_name = table.name if instance == self.target else None
+                    self.overrides(instance, attrs, target_name, f"session {s.name}")
+            rows = s.attributes.get("Treat source rows as", INSERT_ROWS)
+            if rows != INSERT_ROWS:
+                self.todo(s.name, f"rows are treated as {rows!r}; only inserts are translated")
+            if s.attributes.get("Incremental Aggregation") == YES:
+                self.todo(s.name, "incremental aggregation is not translated")
+
+    def overrides(self, instance: str, attrs: dict, target: str | None, where: str) -> None:
+        for attr, value in attrs.items():
+            if attr in SCHEMA_OVERRIDES:
+                self.issue(instance, f"{where} sets {attr} {value!r}: dbt picks the schema")
+            elif attr in RESULT_OVERRIDES and not (
+                (attr == "Select Distinct" and value != YES)
+                or (attr == "Pre SQL" and target and _truncates(value, target))
+            ):
+                self.todo(instance, f"{where} sets {attr} {value!r}; not translated")
 
     def emit(self, name: str, t: Transformation) -> list[tuple[str, str]]:
         if t.type == SOURCE_QUALIFIER:
@@ -293,14 +386,24 @@ class _TargetBuilder:
             cols.append(
                 col if feed and feed[1].upper() == p.name.upper() else f"{col} as {ident(p.name)}"
             )
-        return _select(cols) + f"\nfrom {self.relation(table)}"
+        return _select(cols) + f"\nfrom {self.relation(name, table)}"
 
-    def relation(self, table: Table) -> str:
-        # ref() only when another mapping writes the table; a mapping reading RAW.X and
-        # writing DW.X reads its own source.
-        if self.producers.get(table.name, set()) - {self.m.name}:
-            return f"{{{{ ref('{table.name.lower()}') }}}}"
-        return f"{{{{ source('{source_name(table)}', '{table.name.lower()}') }}}}"
+    def relation(self, name: str, table: Table) -> str:
+        """ref() to the model another mapping writes this table with, else source()."""
+        writers = _writers_of(self.writers, self.m.name, table)
+        if not writers:
+            return f"{{{{ source('{source_name(table)}', '{table.name.lower()}') }}}}"
+        first = writers[0]
+        if len(writers) > 1:
+            models = ", ".join(w.model for w in writers)
+            self.todo(
+                name,
+                f"{table.name} is written by {len(writers)} models ({models}); PowerCenter"
+                f" appends them all, this reads only {first.model}",
+            )
+        elif not (first.schema and table.owner):
+            self.issue(name, f"{table.name} is linked to model {first.model} by table name only")
+        return f"{{{{ ref('{first.model}') }}}}"
 
     def expression(self, name: str, t: Transformation) -> list[tuple[str, str]]:
         """PowerCenter evaluates variable ports top-down, once per row. Reading a variable
@@ -320,17 +423,25 @@ class _TargetBuilder:
         )
         order = self.order_by(name, up) if reads_previous_row else None
         lags = self._lag_columns(name, up, order, variables, asts, env) if order else {}
-        counters = self._evaluate_variables(name, tr, up, order, variables, asts, env, set(lags))
+        levels, counters = self._evaluate_variables(
+            name, tr, up, order, variables, asts, env, set(lags)
+        )
 
         cols = []
         for p in self.needed_outputs(name, t):
             value = env[p.name.upper()] if p.is_input else tr.translate(p.expression or "null")
             cols.append(_alias(value, p.name))
 
-        row_number = [f"row_number() over (order by {order}) as {ROW}"] if order else []
-        helpers = [("rows", row_number), ("prev", list(lags.values())), ("groups", counters)]
+        stateful = bool(lags or counters)
+        row_number = [f"row_number() over (order by {order}) as {ROW}"] if stateful else []
+        helpers = [
+            ("rows", row_number),
+            ("prev", list(lags.values())),
+            *((f"vars{i or ''}", level) for i, level in enumerate(levels)),
+            ("groups", counters),
+        ]
         ctes, source = [], up
-        for suffix, columns in helpers if lags or counters else []:
+        for suffix, columns in helpers:
             # Helper steps add columns to the upstream rows and are aliased back to the
             # upstream's name, so every `upstream.column` reference keeps working.
             if columns:
@@ -363,26 +474,47 @@ class _TargetBuilder:
                 )
         return lags
 
-    def _evaluate_variables(self, name, tr, up, order, variables, asts, env, lagged) -> list[str]:
-        """Variables in evaluation order; each one's SQL goes into env for later ports.
-        Running counters become a window over the row order; returns their helper columns."""
-        counters = []
+    def _evaluate_variables(
+        self, name, tr, up, order, variables, asts, env, lagged
+    ) -> tuple[list[list[str]], list[str]]:
+        """Variables in evaluation order. Each one is computed once, as a column of a helper
+        step, and later ports read the column: pasting its SQL into every reader would
+        grow exponentially along a chain (v2 = v1 + v1, v3 = v2 + v2). A variable reading
+        one computed in the current step starts the next step. Running values are windows
+        over the row order, evaluated in the final select, and so are variables reading
+        them. Returns (columns per helper step, running-value helper columns)."""
+        levels: list[list[str]] = [[]]
+        in_level: set[str] = set()
+        windowed: set[str] = set()  # variables whose SQL is a window function
+        running = []
         for i, v in enumerate(variables):
             key, node = v.name.upper(), asts[v.name.upper()]
             # not yet evaluated in this row, and not already resolved to lag()
             pending = {w.name.upper() for w in variables[i:]} - lagged
             stateful = refs(node) & pending
-            if not stateful:
-                env[key] = f"({tr.translate(v.expression or 'null')})"
+            if stateful:
+                found = self._running(name, tr, up, order, v, node, pending | windowed)
+                if found is None:
+                    msg = f"variable port {v.name} reads the previous row's {sorted(stateful)}"
+                    env[key] = tr.todo(msg)
+                else:
+                    running.extend(found[0])
+                    env[key] = found[1]
+                    windowed.add(key)
                 continue
-            counter = self._counter(name, tr, up, order, v, node, pending)
-            if counter is None:
-                msg = f"variable port {v.name} reads the previous row's {sorted(stateful)}"
-                env[key] = tr.todo(msg)
-            else:
-                counters.append(counter[0])
-                env[key] = counter[1]
-        return counters
+            sql = tr.translate(v.expression or "null")
+            if refs(node) & windowed:
+                env[key] = f"({sql})"
+                windowed.add(key)
+                continue
+            if refs(node) & in_level:
+                levels.append([])
+                in_level = set()
+            col = f"__v_{v.name.lower()}"
+            levels[-1].append(f"{sql} as {col}")
+            in_level.add(key)
+            env[key] = f"{up}.{col}"
+        return [level for level in levels if level], running
 
     def order_by(self, name: str, up: str) -> str | None:
         """ORDER BY for previous-row semantics: the keys of the Sorter feeding this step."""
@@ -403,32 +535,42 @@ class _TargetBuilder:
                 keys.append(f"{up}.{ident(p.name)} {direction} nulls {nulls}")
         return ", ".join(keys)
 
-    def _counter(self, name, tr, up, order, v: Port, node, pending) -> tuple[str, str] | None:
-        """IIF(cond, v + k, init): add k to the previous row's value while cond is TRUE,
-        otherwise restart at init (evaluated on the restart row). A numeric variable starts
-        at 0 before the first row. Returns (helper column, value SQL), or None."""
-        pattern = _match_counter(node, v.name.upper())
-        if pattern is None or order is None or type_family(v.datatype) != NUMBER:
+    def _running(
+        self, name, tr, up, order, v: Port, node, unavailable
+    ) -> tuple[list[str], str] | None:
+        """A _Running variable: each restart row (the init branch; a NULL condition takes
+        the ELSE branch) starts a group holding init, evaluated on that row. Every other
+        row keeps the previous value, plus step. Before the first restart the variable
+        holds its initial value (0, '', 1-1-0001). Returns (helper columns, value SQL)."""
+        pattern = _match_running(node, v.name.upper())
+        if pattern is None or order is None:
             return None
-        # cond and init may only read current-row values (or lag()-resolved variables)
-        if (refs(pattern.cond) | refs(pattern.init)) & pending:
+        if pattern.step is not None and type_family(v.datatype) != NUMBER:
             return None
-        cond, init, k = tr.sql(pattern.cond), tr.sql(pattern.init), pattern.step
-        group = f"__restarts_{v.name.lower()}"
-        restarts = (
-            f"sum(case when coalesce({cond}, false) then 0 else 1 end)"
-            f" over (order by {up}.{ROW}) as {group}"
-        )
+        # cond, step and init may only read current-row values or lag()-resolved variables
+        parts = [pattern.cond, pattern.init, *([pattern.step] if pattern.step else [])]
+        if set().union(*map(refs, parts)) & unavailable:
+            return None
+        cond = f"coalesce({tr.sql(pattern.cond)}, false)"
+        keeps = cond if pattern.keeps_on_true else f"not {cond}"
+        group, step = f"__restarts_{v.name.lower()}", f"__step_{v.name.lower()}"
+        columns = [
+            f"sum(case when {keeps} then 0 else 1 end) over (order by {up}.{ROW}) as {group}"
+        ]
         window = f"over (partition by {up}.{group} order by {up}.{ROW})"
-        n = f"row_number() {window}"
-        if refs(pattern.init):
-            init = f"first_value({init}) {window}"
         value = (
-            f"(case when {up}.{group} = 0 then {k} * {n}"  # no restart yet: 0 + k * n
-            f" else {init} + {k} * ({n} - 1) end)"
+            f"case when {up}.{group} = 0 then {_initial_value(v.datatype)}"
+            f" else first_value({tr.sql(pattern.init)}) {window} end"
         )
-        self.issue(name, f"{v.name} is a running counter: window function ordered by {order}")
-        return restarts, value
+        if pattern.step is not None:
+            columns.append(f"case when {keeps} then {tr.sql(pattern.step)} else 0 end as {step}")
+            # v + NULL is NULL, and stays NULL until the next restart; sum() would skip it
+            value = (
+                f"case when bool_or({up}.{step} is null) {window} then null"
+                f" else {value} + sum({up}.{step}) {window} end"
+            )
+        self.issue(name, f"{v.name} is a running value: window function ordered by {order}")
+        return columns, f"({value})"
 
     def warn_assigned_before_compared(self, name, t: Transformation, variables, asts):
         """`v_X = PORT` followed by a later port comparing v_X with PORT: v_X already holds
@@ -495,6 +637,10 @@ class _TargetBuilder:
         sql = _select(cols) + f"\nfrom {self.single_upstream(name, t)}"
         if group_by:
             sql += "\ngroup by " + ", ".join(env[p.name.upper()] for p in group_by)
+        else:
+            # PowerCenter outputs the last row received: no input, no row. SQL would
+            # return one row of NULLs (and 0 for COUNT).
+            sql += "\nhaving count(*) > 0"
         return sql
 
     def aggregate_output(
@@ -611,6 +757,12 @@ class _TargetBuilder:
         return _select(cols) + f"\nfrom {ups[0] if ups else '(select 1)'}"
 
 
+def _port_named(t: Transformation | None, name: str) -> Port | None:
+    if t is None:
+        return None
+    return next((p for p in t.ports if p.name.upper() == name.upper()), None)
+
+
 def _parse_or_none(text: str | None):
     if not text:
         return None
@@ -624,6 +776,12 @@ def _initial_value(datatype: str) -> str:
     """A variable port's value before the first row (Transformation Guide, variable
     initialization): 0 for numbers, '' for strings, 1/1/0001 for dates."""
     return {STRING: "''", DATE: "timestamp '0001-01-01'"}.get(type_family(datatype), "0")
+
+
+def _truncates(sql: str, table: str) -> bool:
+    """`TRUNCATE TABLE [schema.]table`: the full refresh a dbt table model already does."""
+    pattern = rf"truncate\s+table\s+(\w+\.)?{re.escape(table)}\s*;?"
+    return re.fullmatch(pattern, sql.strip(), re.IGNORECASE) is not None
 
 
 def _definition(tables: dict[str, Table], name: str, kind: str) -> Table:
@@ -673,40 +831,84 @@ def source_name(table: Table) -> str:
     return (table.owner or "src").lower()
 
 
-def producers(folder: Folder) -> dict[str, set[str]]:
-    """Table name -> names of the mappings that write it."""
-    out: dict[str, set[str]] = {}
+@dataclass(frozen=True)
+class Written:
+    """One target instance writing a table: its mapping, model and schema (if known)."""
+
+    mapping: str
+    target: str
+    model: str
+    schema: str | None
+
+
+def written_tables(folder: Folder) -> dict[str, list[Written]]:
+    """Table name -> every target instance writing it, in mapping order. Model names are
+    the table name, suffixed with the instance name when a table is written twice."""
+    out: dict[str, list[Written]] = {}
+    seen: set[str] = set()
     for m in folder.mappings:
+        sessions = [s for s in folder.sessions if s.mapping == m.name]
         for t in m.targets():
             table = _definition(folder.targets, t.ref, "target")
-            out.setdefault(table.name, set()).add(m.name)
+            model = table.name.lower()
+            if model in seen:
+                model = f"{model}__{t.name.lower()}"
+            seen.add(model)
+            schema = _target_schema(t.name, t.attributes, sessions)
+            out.setdefault(table.name, []).append(Written(m.name, t.name, model, schema))
     return out
+
+
+def _target_schema(instance: str, attributes: dict, sessions: list[Session]) -> str | None:
+    """Target definitions carry no schema; a session's literal Table Name Prefix or a
+    `TRUNCATE TABLE schema.table` Pre SQL tells where the mapping writes."""
+    for s in sessions:
+        prefix = s.overrides.get(instance, {}).get("Table Name Prefix", "")
+        if prefix and not prefix.startswith("$$"):
+            return prefix
+    found = re.match(r"\s*truncate\s+table\s+(\w+)\.", attributes.get("Pre SQL", ""), re.I)
+    return found.group(1) if found else None
+
+
+def _writers_of(writers: dict[str, list[Written]], reader: str, table: Table) -> list[Written]:
+    """Models another mapping writes this source table with. A writer whose schema is
+    known and differs from the source's owner (DW.X vs RAW.X) is a different table."""
+    return [
+        w
+        for w in writers.get(table.name, [])
+        if w.mapping != reader
+        and not (w.schema and table.owner and w.schema.upper() != table.owner.upper())
+    ]
 
 
 def ref_only_tables(folder: Folder) -> set[str]:
     """Source tables that every reading mapping reads through ref(): no source() needed."""
-    writers = producers(folder)
-    readers: dict[str, set[str]] = {}
+    writers = written_tables(folder)
+    readers: dict[str, list[tuple[str, Table]]] = {}
     for m in folder.mappings:
         for i in m.instances.values():
             if i.type == SOURCE_INSTANCE:
                 table = _definition(folder.sources, i.ref, "source")
-                readers.setdefault(table.name, set()).add(m.name)
+                readers.setdefault(table.name, []).append((m.name, table))
     return {
-        table
-        for table, mappings in readers.items()
-        if all(writers.get(table, set()) - {m} for m in mappings)
+        name
+        for name, reads in readers.items()
+        if all(_writers_of(writers, m, table) for m, table in reads)
     }
 
 
 def build_models(folder: Folder) -> list[Model]:
-    writers = producers(folder)
-    models, seen = [], set()
+    writers = written_tables(folder)
+    models = []
     for m in folder.mappings:
+        sessions = [s for s in folder.sessions if s.mapping == m.name]
         for t in m.targets():
-            model = _TargetBuilder(folder, m, t.name, writers).build()
-            if model.name in seen:  # the same table loaded by two target instances
-                model.name = f"{model.name}__{t.name.lower()}"
+            model = _TargetBuilder(folder, m, t.name, writers, sessions).build()
+            table = _definition(folder.targets, t.ref, "target").name
+            model.name = next(
+                w.model for w in writers[table] if w.target == t.name and w.mapping == m.name
+            )
+            if model.name != table.lower():  # the same table loaded by two target instances
                 model.issues.append(
                     Issue(
                         WARNING,
@@ -715,6 +917,5 @@ def build_models(folder: Folder) -> list[Model]:
                         f" this flow is model {model.name}",
                     )
                 )
-            seen.add(model.name)
             models.append(model)
     return models

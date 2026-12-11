@@ -93,6 +93,32 @@ I pasted further findings (type checks, readability refactors) and asked:
 
 > go ahead, and redact the Ashby URL
 
+### 17. Commit
+
+> commit and keep the URL in history, it's fine
+
+### 18. Sessions
+
+I pasted a further review finding: sessions are ignored without a warning, although their overrides and parameter files change the result. Then:
+
+> go ahead
+
+### 19. Rejected rows and string precision
+
+I pasted a finding that PowerCenter rejects one bad row where SQL fails the model, and asked the agent to update the README rather than switch to `try_*`. Then:
+
+> Before commiting check this: String precision truncation is missing. [...] Check this against the docs before acting on it.
+
+### 20. Cross-mapping links
+
+While the agent worked, I pasted: tables are linked across mappings by name only; two mappings writing one table; model names clashing with an existing dbt project.
+
+### 21. Variable ports, stateful patterns, empty aggregates
+
+While the agent worked, I pasted: variable ports are pasted into every reader (exponential along a chain); carry-forward and running sums are not covered; an Aggregator with no group-by returns a row for no input, which PowerCenter does not. Then:
+
+> I'll post more findings for you to check, fix whatever is really needed and I'll tell you when to commit. Here are some more findings: Make the reference test check fresh data. [...] Add a make check target that runs convert → build → diff → test, so the test can't pass on stale data.
+
 ## Where the agent got it wrong, and how it was caught
 
 | # | What the agent did | How it was caught | Fix |
@@ -107,6 +133,11 @@ I pasted further findings (type checks, readability refactors) and asked:
 | 8 | In the corrected-mapping experiment, flipped the joiner's master/detail flags but kept the downstream ORDER_ID connector on the (now master) side, so the 483 recovered orders came out with a NULL key | The diff showed 483 rows only ours and 483 only in jaffle-shop: same count, keys not matching | The swap also rewires the outgoing key connector to the detail-side port |
 | 9 | Shipped nine converter bugs the demo never exercises: `lag()` returned NULL on the first row instead of the variable's initial value (0 / '' / 1/1/0001); a counter restarting at a port value re-evaluated it on every row instead of the restart row; a distinct Sorter deduplicated only on the ports read downstream; `_alias` dropped the alias of `up.a - up.net` because it ended in `.net`; Aggregator expressions on ungrouped ports made invalid SQL; a numeric `$$PARAM` without default rendered `None`; an unknown source type wrote `None` into `_seeds.yml`; mapplets and shortcuts crashed with a `KeyError`; two target instances of one table produced two models with the same name | Final review: a correctness review (`/code-review`) and a test-gap review, run as separate agents. Two findings were raised by both | Fixed all nine, one regression test each; all nine tests fail on the pre-fix code. Demo output unchanged |
 | 10 | Six more converter bugs, plus a false README claim. (a) `ref()` was used for any source whose name some mapping writes, so a mapping reading `RAW.CUSTOMERS` and writing `DW.CUSTOMERS` produced a model that referenced itself. (b) Source Qualifier overrides were logged as warnings while the README said TODO, and a Source Qualifier with no source crashed. (c) `\|\|` chains doubled the SQL per operand (155 KB for 12). (d) `lag()`, the running sum and `row_number()` each re-sorted by the Sorter keys, so on ties a counter could skip or repeat numbers. (e) Converting into a new project crashed (no `seeds/`), and `models/` was wiped, user models included. (f) Shortcuts were not resolved, and a second (shared) folder in the export would have overwritten `_sources.yml` | An external review, then verified by the agent. Not every finding held: the reviewer said mapplet instances have `TYPE="TRANSFORMATION"`. Real exports on GitHub show `TYPE="MAPPLET"` plus `TRANSFORMATION_TYPE="Mapplet"`; the agent checked and kept its test XML. Looking at those exports also showed how shortcuts appear (a second, shared `<FOLDER>`), which turned "raise a clear error" into resolving them | All fixed with regression tests, which fail on the pre-fix code (the tie test included). Stateful windows now share one `row_number()`. Demo output and both diffs unchanged |
+| 11 | Ignored everything outside the mapping graph without a word: session overrides, the session's parameter file, and target `Pre SQL` in the mappings (the Source Qualifier check never looked at targets). In the demo, all 16 targets truncate themselves in `Pre SQL`, and the enriched session reads `$$RUN_DATE` from a parameter file | External review; the agent then profiled the demo's sessions. The review's counts overstated it: none of the 142 session instances carries an override, and "Truncate target table option" is `NO` everywhere, because the truncate is in the target's `Pre SQL` instead | Sessions and target attributes are parsed and reported (TODO when the result changes, warning for schema overrides and parameter files). The demo gains one warning and no TODOs |
+| 12 | Ignored string precision. PowerCenter silently cuts a string to the precision of the port it is passed into; every string was `varchar` without a length. The same class of silent bug as #7 | Review finding; the agent checked it against the Transformation Language Reference (silent on it) and then Informatica's knowledge base (KB 625315: truncation at the next transformation's port, not within one Expression) | Truncation at receiving ports; three tests, two of which fail on the old code. No demo column is long enough to be cut |
+| 13 | Linked tables across mappings by name only, so a reader of `RAW.CUSTOMERS` would get the model of a mapping writing `DW.CUSTOMERS`; a table written by two models was silently linked to one; generated model names could shadow the project's own | Review finding | Schema taken from the session's Table Name Prefix or the target's `TRUNCATE TABLE schema.table` Pre SQL and matched against the source owner (all demo links match on schema); name-only links warn; several writers is a TODO; the CLI stops on a model-name clash |
+| 14 | Pasted each variable port's SQL into every reader, so `v2 = v1 + v1, v3 = v2 + v2` grew exponentially; covered only literal-step counters, not running sums or carry-forward; an Aggregator without group-by returned one row for no input | Review finding; the agent checked the empty-input case in the Transformation Guide ("returns one row for all input rows … the last row received") and Informatica forum threads | Variables computed once in helper steps; one restart-group window for counters, running sums and carry-forward with PowerCenter's NULL rules; `having count(*) > 0`. Six tests, all failing on the old code |
+| 15 | The reference test read whatever DuckDB file was last built, so it could pass on stale data | Review finding | The test fails when a DuckDB file is older than the converter or the XML; `make check` rebuilds everything first |
 
 ## Process outline
 
@@ -174,3 +205,13 @@ I pasted further findings (type checks, readability refactors) and asked:
     - Fixed: the six converter bugs; `SYSDATE`/`SESSSTARTTIME`; escaped parameter defaults; one datatype classifier (case-insensitive) instead of four lists.
     - Refactored, with no behaviour change (the demo's diff reports came out byte-identical): issues carry their kind instead of a text prefix, and the translator reports them through a callback, which removed two copy-forward helpers; `expression()` split into named steps; the counter pattern matched by one function; a `Node` type for the expression tree.
     - README trimmed, `--strict` described as it behaves, next steps added; the personal assignment link redacted from this log.
+13. **Sessions.**
+    - Profiled the demo's sessions before changing anything, and checked real exports on GitHub for where session overrides live: `ATTRIBUTE` children of `SESSTRANSFORMATIONINST`, e.g. `Sql Query` on a Source Qualifier, `Table Name Prefix` on a target, `Owner Name` on a source.
+    - Sessions and target-instance attributes are now parsed. Overrides that change the result are TODOs; schema overrides and parameter files are warnings; a target `Pre SQL` that only truncates that target is accepted as dbt's full refresh.
+    - Demo: one new warning (the enriched session's parameter file, on the one model using `$$RUN_DATE`), still 0 TODOs; diff reports unchanged.
+14. **Row errors, string precision, cross-mapping links.**
+    - Row errors: documented, not emulated. `try_*` would keep a bad row as NULL where PowerCenter drops it; a faithful rejected-rows model is listed as a next step.
+    - String precision: verified in Informatica's knowledge base before changing anything, then implemented at receiving ports.
+    - Links: by schema and name where the schema can be recovered, which it can for every demo target (their truncate Pre SQL names it).
+    - Demo diff reports unchanged.
+15. **Variables, stateful patterns, empty aggregates, fresh reference data.** All fixed with tests that fail on the old code; `make check` runs the whole chain. Demo diff reports unchanged.

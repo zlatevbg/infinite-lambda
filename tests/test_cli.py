@@ -63,3 +63,15 @@ def test_shortcut_to_a_folder_that_was_not_exported_is_a_clear_error(tmp_path, c
     assert main([_export(tmp_path, xml), "--project", str(tmp_path / "p")]) == 2
 
     assert "source definition 'Shortcut_to_RAW' is not in the export" in capsys.readouterr().err
+
+
+def test_refuses_to_shadow_a_model_the_project_already_has(tmp_path, capsys):
+    project = tmp_path / "project"
+    theirs = project / "models" / "marts" / "t.sql"
+    theirs.parent.mkdir(parents=True)
+    theirs.write_text("select 1")
+
+    assert main([_export(tmp_path, _simple().xml()), "--project", str(project)]) == 2
+
+    assert "already has models named t" in capsys.readouterr().err
+    assert not (project / "models" / "pwc2dbt").exists()

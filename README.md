@@ -13,7 +13,8 @@ make reference  # clone jaffle-shop (pinned SHA), copy its raw CSVs as seeds, bu
 make build      # dbt seed + dbt build of the converted project -> .work/pwc.duckdb
 make diff       # converted vs jaffle-shop -> docs/reference-diff.md
 make corrected  # fix the mapping's bugs in a copy of the XML, convert, build, diff -> docs/reference-diff-corrected.md
-make test       # pytest; the diff tests read the DuckDB files above and are skipped until they exist
+make test       # pytest; the diff tests read the DuckDB files above: skipped until they exist, failing when older than the code
+make check      # all of the above, rebuilt from the current code, then lint
 make lint
 ```
 
@@ -29,29 +30,34 @@ Code: `pwc2dbt/model.py` (XML → dataclasses), `expr.py` (expression parser and
 ## What is handled
 
 - **Transformations:** Source Qualifier (one source), Expression, Filter, Sorter (including distinct and NULL ordering), Aggregator, Joiner (all four join types), Router (one CTE per group, including DEFAULT), Union (`pmuniontrans`, ports paired through `FIELDDEPENDENCY`).
-- **Ports** in PowerCenter's evaluation order (inputs, variables top-down, outputs). **Stateful variable ports**, which read the previous row: a previous-row copy becomes `lag()` and a counter `IIF(cond, v + k, init)` a running count, both over the row order of the Sorter directly upstream.
+- **Ports** in PowerCenter's evaluation order (inputs, variables top-down, outputs); each variable is computed once, as a column, and read by later ports. **Stateful variable ports**, which read the previous row: a previous-row copy becomes `lag()`; `IIF(cond, v + step, init)` and `IIF(cond, init, v + step)` (counters, running sums, and carry-forward without a step) become windows over restart groups, keeping PowerCenter's NULLs (a NULL step makes the sum NULL until the next restart; an assigned NULL is carried). All over the row order of the Sorter directly upstream.
 - **Expressions:** Informatica precedence, NULL semantics of `||` and `IIF`, `ISNULL`, string and aggregate functions, `TRUNC`, `DATE_DIFF`, `TO_DATE`/`TO_CHAR` format strings, `SYSDATE`, and `$$PARAMETERS` as dbt vars.
 - **Shortcuts** to sources, targets and transformations, when the shared folder is in the same export (PowerCenter adds it when exporting with dependencies).
 - **Target types:** every target column is cast to its declared type. A bare Oracle `NUMBER` becomes `double`.
+- **Sessions** are read for what changes the result, not translated. A session's overrides of an instance's SQL query, filter, join, pre/post SQL or table name, and a load mode other than plain inserts, are TODOs. A schema or owner override is a warning (dbt chooses the schema). A target's `Pre SQL` that only truncates that target is accepted: it is the full refresh a dbt table model already does (all 16 demo targets have one). A session parameter file is a warning on every model that uses `$$` parameters, since its values replace the defaults at run time; the demo's enriched session has one.
 
 ## Assumptions
 
 - PowerCenter's default server settings: comparisons with NULL return NULL, and aggregates ignore NULLs.
+- An Aggregator without group-by ports outputs no row for no input (it outputs the last row received), where SQL returns one row of NULLs.
 - Two-digit years follow DuckDB (pivot at 69), not PowerCenter (current century); flagged as a warning.
 - Division by zero is a row error in PowerCenter but `inf`/NULL in DuckDB; not translated.
-- One folder with mappings per export, DuckDB, full refresh, every model a `table`.
+- **A failing row fails the model.** PowerCenter rejects a row whose expression or target conversion fails (e.g. `TO_DATE('2024-13-45', …)`, an overflowing cast) and carries on; the demo's sessions have *Stop on errors* = 0. The SQL fails the whole model instead. That is deliberate: `try_*` functions would keep the row with a NULL, silently, where PowerCenter drops it.
+- **Strings are cut to the precision of the port they are passed into**, as PowerCenter does silently (not within one transformation, and not at a target, where the database decides).
+- **Tables are linked across mappings by schema and name.** Target definitions carry no schema, so it is taken from a session's `Table Name Prefix` or a `TRUNCATE TABLE schema.table` Pre SQL; without either, the link is by name only, with a warning. A table that several models write (PowerCenter appends them) is a TODO for its readers.
+- One folder with mappings per export, DuckDB, full refresh, every model a `table`. Generated model names must not clash with the project's own: the converter stops if they do.
 - **Faithful translation:** the converter never fixes the mapping's logic. Suspicious logic it can detect becomes a `WARNING(converter)` in the SQL and the report.
 
 ## What is not handled
 
 Reported as TODO: Lookup, Normalizer, Sequence Generator, Update Strategy and other transformation types; mapplets; Source Qualifier overrides (SQL query, user-defined join, source filter, pre/post SQL, Select Distinct) and multi-source Source Qualifiers; functions outside the list above (e.g. `DECODE`, `SUBSTR`, `ROUND`, `ADD_TO_DATE`); aggregate expressions that mix aggregates with ungrouped ports; other stateful patterns, or ones without a Sorter directly upstream.
 
-Not reported: nested aggregates such as `MAX(COUNT(x))` produce invalid SQL. Not modelled at all: sessions and workflows (session overrides, connections, pushdown), incremental loads, target load order, update strategies.
+Not reported: nested aggregates such as `MAX(COUNT(x))` produce invalid SQL. Not modelled at all: workflows, connections, pushdown, target load order and the contents of parameter files.
 
 ## Where the output is most likely wrong
 
 1. **Stateful variable ports.** The converter assumes the Sorter's order reaches the Expression intact, in a single partition. Rows tied on the sort keys get one consistent order in the SQL, but not necessarily the one a PowerCenter session would see.
-2. **Types.** Intermediate ports are not cast to their declared type, only target columns: an integer port computing `V / 2` keeps its fraction where PowerCenter converts it before an Aggregator sums it. Also decimal precision and rounding vs PowerCenter's 28-digit Decimal, and implicit string/number/date conversions in comparisons.
+2. **Types.** Intermediate ports are not cast to their declared type, only target columns: an integer port computing `V / 2` keeps its fraction where PowerCenter converts it before an Aggregator sums it. With the session's "Enable high precision" off (as in the demo), PowerCenter computes Decimal ports as Double, about 15 significant digits; the SQL keeps exact decimals. Also implicit string/number/date conversions in comparisons.
 3. **Session settings** that change NULL semantics ("Treat Null In Comparison Operators As", "Aggregate treat nulls as zero").
 4. **Everything in the report marked TODO.** The demo has none; most real exports will.
 
@@ -72,7 +78,7 @@ Not visible in this data: the Router DEFAULT groups are unconnected, so rows mat
 
 **Proof** (`make corrected`): `scripts/correct_mapping.py` edits a copy of the XML (uncrosses the connectors, which fixes #1 and #2; swaps the joiner sides; reorders the two variable ports; accepts `'True'`), converts it with the *unchanged* converter and diffs again. The 20 divergences drop to 4, all on the 483 orders without items, where the mapping deliberately writes 0 and jaffle-shop NULL. A test asserts exactly that remainder. #5 has no jaffle-shop counterpart.
 
-Limits of this check: it asserts *which* columns diverge, not by how much (the counts in `docs/reference-diff.md` show that on review), and it reads the DuckDB files as last built, so run `make convert build diff` before `make test`. The XML matches `dbt-labs/jaffle-shop`, not `jaffle_shop_duckdb`, so that is the reference.
+Limits of this check: it asserts *which* columns diverge, not by how much (the counts in `docs/reference-diff.md` show that on review), and it reads the DuckDB files as built: it fails when they are older than the converter or the XML, and `make check` rebuilds them first. The XML matches `dbt-labs/jaffle-shop`, not `jaffle_shop_duckdb`, so that is the reference.
 
 ## Tests
 
@@ -80,11 +86,11 @@ Limits of this check: it asserts *which* columns diverge, not by how much (the c
 
 ## Where the coding agent got it wrong
 
-The agent (Claude Code, Opus 5.5) made 10 mistakes that were caught; all are in the [agent log](docs/agent-log.md#where-the-agent-got-it-wrong-and-how-it-was-caught) with how each was caught. The ones that mattered most:
+The agent (Claude Code, Opus 5.5) made 15 mistakes that were caught; all are in the [agent log](docs/agent-log.md#where-the-agent-got-it-wrong-and-how-it-was-caught) with how each was caught. The ones that mattered most:
 
 - **Silent data corruption with a green build.** It mapped the bare Oracle `number` (exported as precision 15, scale 0) to `decimal(15,0)`, which rounded `subtotal` and `tax_paid` to whole dollars. Caught while listing column types for the reference diff, then confirmed in Informatica's datatype reference.
 - **Semantics from memory.** Four expression-language details (`NULL || NULL`, `IIF`'s default, date-part aliases, two-digit years) were wrong until checked against the Transformation Language Reference.
-- **Bugs only independent reviews found.** Reviews run as separate agents, and then an external review, found 15 converter bugs the demo never exercises, e.g. a model that `ref()`-ed itself when a mapping reads and writes tables with the same name, counters that skipped numbers on tied sort keys, and a README claim (Source Qualifier overrides "reported as TODO") that the code did not honour.
+- **Bugs only independent reviews found.** Reviews run as separate agents, and then an external review, found 21 converter bugs the demo never exercises, e.g. a model that `ref()`-ed itself when a mapping reads and writes tables with the same name, counters that skipped numbers on tied sort keys, and a README claim (Source Qualifier overrides "reported as TODO") that the code did not honour.
 
 The lesson: a green `dbt build` proved very little. Each real bug was found by diffing data against an independent reference, by checking a claim against vendor documentation, or by a review that didn't share the author's assumptions.
 
@@ -97,4 +103,5 @@ In short: profile the XML → interview to settle scope → approved plan → re
 ## Next steps
 
 - **Row order through passive transformations.** Stateful ports currently need a Sorter directly upstream; tracing the order through Expressions and Filters would cover far more real mappings than new counter patterns.
+- **Rejected rows.** An opt-in mode wrapping fallible expressions in `try_*`, filtering failed rows out and writing them to a companion `<model>__rejected` model, PowerCenter's reject file.
 - **Other warehouses.** The hand-written parser fits Informatica's language; using sqlglot as the output layer would add Snowflake/BigQuery dialects and formatting.

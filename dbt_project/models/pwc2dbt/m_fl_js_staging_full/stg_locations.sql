@@ -25,11 +25,11 @@ exp_locations as (
 srt_loc_before as (
     -- sorted by location_id asc: row order only matters to stateful ports downstream
     select
-        exp_locations.location_id,
-        exp_locations.location_name,
+        left(exp_locations.location_id, 100) as location_id,
+        left(exp_locations.location_name, 100) as location_name,
         exp_locations.opened_date,
         exp_locations.tax_rate,
-        exp_locations.region
+        left(exp_locations.region, 10) as region
     from exp_locations
 ),
 
@@ -69,11 +69,11 @@ rtr_region__g_emea as (
 srt_apac as (
     -- sorted by location_id1 asc: row order only matters to stateful ports downstream
     select
-        rtr_region__g_apac.location_id1,
-        rtr_region__g_apac.location_name1,
+        left(rtr_region__g_apac.location_id1, 100) as location_id1,
+        left(rtr_region__g_apac.location_name1, 100) as location_name1,
         rtr_region__g_apac.opened_date1,
         rtr_region__g_apac.tax_rate1,
-        rtr_region__g_apac.region1
+        left(rtr_region__g_apac.region1, 10) as region1
     from rtr_region__g_apac
 ),
 
@@ -90,11 +90,11 @@ exp_apac_rename_trans as (
 srt_emea as (
     -- sorted by location_id4 asc: row order only matters to stateful ports downstream
     select
-        rtr_region__g_emea.location_id4,
-        rtr_region__g_emea.location_name4,
+        left(rtr_region__g_emea.location_id4, 100) as location_id4,
+        left(rtr_region__g_emea.location_name4, 100) as location_name4,
         rtr_region__g_emea.opened_date4,
         rtr_region__g_emea.tax_rate4,
-        rtr_region__g_emea.region4
+        left(rtr_region__g_emea.region4, 10) as region4
     from rtr_region__g_emea
 ),
 
@@ -111,11 +111,11 @@ exp_emea_rename_trans as (
 srt_amer as (
     -- sorted by location_id3 asc: row order only matters to stateful ports downstream
     select
-        rtr_region__g_amer.location_id3,
-        rtr_region__g_amer.location_name3,
+        left(rtr_region__g_amer.location_id3, 100) as location_id3,
+        left(rtr_region__g_amer.location_name3, 100) as location_name3,
         rtr_region__g_amer.opened_date3,
         rtr_region__g_amer.tax_rate3,
-        rtr_region__g_amer.region3
+        left(rtr_region__g_amer.region3, 10) as region3
     from rtr_region__g_amer
 ),
 
@@ -131,42 +131,42 @@ exp_amer_rename_trans as (
 
 un_regions as (
     select
-        exp_apac_rename_trans.location_id,
-        exp_apac_rename_trans.location_name,
+        left(exp_apac_rename_trans.location_id, 100) as location_id,
+        left(exp_apac_rename_trans.location_name, 100) as location_name,
         exp_apac_rename_trans.opened_date,
         exp_apac_rename_trans.tax_rate,
-        exp_apac_rename_trans.region
+        left(exp_apac_rename_trans.region, 10) as region
     from exp_apac_rename_trans
 
     union all
 
     select
-        exp_amer_rename_trans.location_id,
-        exp_amer_rename_trans.location_name,
+        left(exp_amer_rename_trans.location_id, 100) as location_id,
+        left(exp_amer_rename_trans.location_name, 100) as location_name,
         exp_amer_rename_trans.opened_date,
         exp_amer_rename_trans.tax_rate,
-        exp_amer_rename_trans.region
+        left(exp_amer_rename_trans.region, 10) as region
     from exp_amer_rename_trans
 
     union all
 
     select
-        exp_emea_rename_trans.location_id,
-        exp_emea_rename_trans.location_name,
+        left(exp_emea_rename_trans.location_id, 100) as location_id,
+        left(exp_emea_rename_trans.location_name, 100) as location_name,
         exp_emea_rename_trans.opened_date,
         exp_emea_rename_trans.tax_rate,
-        exp_emea_rename_trans.region
+        left(exp_emea_rename_trans.region, 10) as region
     from exp_emea_rename_trans
 ),
 
 srt_loc_after as (
     -- sorted by location_id asc: row order only matters to stateful ports downstream
     select
-        un_regions.location_id,
-        un_regions.location_name,
+        left(un_regions.location_id, 100) as location_id,
+        left(un_regions.location_name, 100) as location_name,
         un_regions.opened_date,
         un_regions.tax_rate,
-        un_regions.region
+        left(un_regions.region, 10) as region
     from un_regions
 )
 

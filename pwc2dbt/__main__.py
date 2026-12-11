@@ -50,6 +50,16 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     models_dir = args.project / GENERATED
+    # dbt model names are project-wide: refuse to shadow a model the project already has
+    existing = {
+        p.stem: p
+        for p in (args.project / "models").rglob("*.sql")
+        if not p.is_relative_to(models_dir)
+    }
+    if clashes := sorted(m.name for m in models if m.name in existing):
+        names = ", ".join(f"{n} ({existing[n]})" for n in clashes)
+        print(f"pwc2dbt: the project already has models named {names}", file=sys.stderr)
+        return 2
     shutil.rmtree(models_dir, ignore_errors=True)
     models_dir.mkdir(parents=True)
     (models_dir / "_sources.yml").write_text(sources_yml(folder))
