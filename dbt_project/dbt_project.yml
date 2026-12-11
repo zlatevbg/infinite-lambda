@@ -1,0 +1,13 @@
+name: pwc_jaffle_shop
+version: "1.0.0"
+config-version: 2
+profile: pwc_jaffle_shop
+
+model-paths: ["models"]
+seed-paths: ["seeds"]
+target-path: "target"
+clean-targets: ["target", "dbt_packages"]
+
+models:
+  pwc_jaffle_shop:
+    +materialized: table

@@ -1,0 +1,8 @@
+# Paths are relative to the working directory: run dbt from dbt_project/ (the Makefile does).
+pwc_jaffle_shop:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: ../.work/pwc.duckdb
+      schema: main
