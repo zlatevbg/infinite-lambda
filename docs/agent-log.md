@@ -65,6 +65,10 @@ The agent could not fetch docs.informatica.com (HTTP 403 for both the fetch tool
 
 > commit and start step 6
 
+### 11. Corrected-mapping experiment
+
+> commit and do the corrected-mapping experiment
+
 ## Where the agent got it wrong, and how it was caught
 
 | # | What the agent did | How it was caught | Fix |
@@ -76,6 +80,7 @@ The agent could not fetch docs.informatica.com (HTTP 403 for both the fetch tool
 | 5 | First version of the emitter tests created every input table as `varchar`, and declared numeric source fields as strings. One test also gave a source and a target instance the same name, which a real export cannot do | 5 tests failed with DuckDB binder errors and a `KeyError`. The converter was fine; the test harness was wrong | Harness creates tables typed from the source definitions (as the seeds are); targets can have their own instance name |
 | 6 | First draft of the stateful-port code had two logic bugs. (a) A variable already resolved to `lag()` still counted as "not yet evaluated", which would have rejected the correct previous-row idiom. (b) The "assigned before compared" check only looked at ports physically after the variable, but PowerCenter evaluates all output ports after all variables, whatever their position. One new test also used `%` on a string column | (a) and (b): the agent's own re-read of its diff before running anything, then checking the evaluation order in Informatica's port-order docs. The test bug: a DuckDB binder error | Fixed both; the test now uses a string condition |
 | 7 | Mapped the export's Oracle `number` (precision 15, scale 0) to `decimal(15,0)`. It is an unconstrained Oracle NUMBER, which PowerCenter reads as Double; 15 is Double's default precision. `stg_orders.subtotal` and `tax_paid` were silently rounded to whole dollars, and `dbt build` was green | The agent noticed `subtotal DECIMAL(15,0)` while listing column types for the reference diff, then confirmed it in Informatica's Oracle datatype reference | `number` -> `double`; regression test added |
+| 8 | In the corrected-mapping experiment, flipped the joiner's master/detail flags but kept the downstream ORDER_ID connector on the (now master) side, so the 483 recovered orders came out with a NULL key | The diff showed 483 rows only ours and 483 only in jaffle-shop: same count, keys not matching | The swap also rewires the outgoing key connector to the detail-side port |
 
 ## Process outline
 
@@ -128,3 +133,8 @@ The agent could not fetch docs.informatica.com (HTTP 403 for both the fetch tool
      - the variable-order bug;
      - the `'Y'/'1'` perishable flag.
    - Every other compared column matches exactly. Report: `docs/reference-diff.md`.
+10. **Corrected-mapping experiment.**
+    - `scripts/correct_mapping.py` (`make corrected`) fixes the four mapping bugs in a copy of the XML, then converts it with the unchanged converter, builds it into `.work/corrected.duckdb` and diffs it against jaffle-shop.
+    - The four fixes: uncross the connectors, swap the joiner sides, reorder the two variable ports, accept `'True'` as perishable.
+    - Result (`docs/reference-diff-corrected.md`): 20 divergences become 4, all on the 483 orders without items, where the mapping deliberately writes 0 and jaffle-shop writes NULL.
+    - A pytest asserts exactly that remainder. This is the evidence that the divergences come from the mapping, not the converter.

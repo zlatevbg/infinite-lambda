@@ -1,6 +1,6 @@
 PY := .venv/bin/python
 
-.PHONY: setup reference convert build diff test lint
+.PHONY: setup reference convert build diff corrected test lint
 
 setup:  ## create the venv and install pinned dependencies
 	python3 -m venv .venv
@@ -19,6 +19,10 @@ build:  ## load seeds and build the converted project into .work/pwc.duckdb
 
 diff:  ## compare the converted models with jaffle-shop -> docs/reference-diff.md
 	$(PY) scripts/diff_reference.py
+
+corrected:  ## fix the mapping's bugs in a copy of the XML, convert, build, diff
+	$(PY) scripts/correct_mapping.py
+	$(PY) scripts/diff_reference.py --corrected
 
 test:
 	$(PY) -m pytest -q

@@ -23,3 +23,13 @@ def test_every_listed_root_cause_still_reproduces(found):
     # a listed divergence that disappears means the converter (or the mapping) changed
     stale = set(diff_reference.KNOWN_DIVERGENCES) - set(found)
     assert stale == set()
+
+
+@pytest.mark.skipif(
+    not diff_reference.CORRECTED_DB.exists(),
+    reason="run `make corrected` to build the corrected-mapping experiment",
+)
+def test_corrected_mapping_matches_jaffle_shop_except_documented_design_choices():
+    # scripts/correct_mapping.py fixes the mapping's bugs; the converter is unchanged
+    found = diff_reference.mismatches(diff_reference.run(diff_reference.CORRECTED_DB))
+    assert set(found) == set(diff_reference.CORRECTED_REMAINING)
