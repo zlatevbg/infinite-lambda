@@ -1,0 +1,259 @@
+"""PowerCenter XML export -> plain dataclasses.
+
+Only what the converter reads is modelled; everything else in the export (sessions,
+workflows, partitions, cache sizes) is ignored.
+"""
+
+from __future__ import annotations
+
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+
+INPUT = "INPUT"
+OUTPUT = "OUTPUT"
+VARIABLE = "LOCAL VARIABLE"
+MASTER = "MASTER"
+
+SOURCE_INSTANCE = "SOURCE"
+TARGET_INSTANCE = "TARGET"
+
+
+@dataclass
+class Field:
+    """A column of a source or target definition."""
+
+    name: str
+    datatype: str
+    precision: int
+    scale: int
+    nullable: bool
+
+
+@dataclass
+class Table:
+    """A source or target definition."""
+
+    name: str
+    owner: str
+    fields: list[Field]
+
+
+@dataclass
+class Port:
+    """A TRANSFORMFIELD. PORTTYPE is a '/'-joined set, e.g. 'INPUT/OUTPUT/MASTER'."""
+
+    name: str
+    porttype: str
+    datatype: str
+    precision: int
+    scale: int
+    expression: str | None = None
+    expression_type: str | None = None  # GROUPBY on aggregator ports
+    group: str | None = None  # Router / Union port group
+    ref_field: str | None = None  # Router output port -> its input port
+    sort_key: bool = False
+    sort_descending: bool = False
+
+    def _has(self, flag: str) -> bool:
+        return flag in self.porttype.split("/")
+
+    @property
+    def is_input(self) -> bool:
+        return self._has(INPUT)
+
+    @property
+    def is_output(self) -> bool:
+        return self._has(OUTPUT)
+
+    @property
+    def is_variable(self) -> bool:
+        return self.porttype == VARIABLE
+
+    @property
+    def is_master(self) -> bool:
+        return self._has(MASTER)
+
+
+@dataclass
+class Group:
+    """Router / Union port group. Router output groups carry the filter condition."""
+
+    name: str
+    type: str
+    expression: str | None
+
+
+@dataclass
+class Transformation:
+    name: str
+    type: str
+    ports: list[Port]
+    attributes: dict[str, str]
+    groups: list[Group] = field(default_factory=list)
+    # Union: input port name -> output port name (FIELDDEPENDENCY)
+    field_dependencies: dict[str, str] = field(default_factory=dict)
+
+    def port(self, name: str) -> Port:
+        return next(p for p in self.ports if p.name == name)
+
+
+@dataclass
+class Connector:
+    from_instance: str
+    from_field: str
+    to_instance: str
+    to_field: str
+
+
+@dataclass
+class Instance:
+    """A node of the mapping graph. `ref` is the instantiated object's name."""
+
+    name: str
+    type: str  # SOURCE / TARGET / TRANSFORMATION
+    ref: str
+    associated_sources: list[str] = field(default_factory=list)  # Source Qualifier only
+
+
+@dataclass
+class Variable:
+    name: str
+    datatype: str
+    default: str
+
+
+@dataclass
+class Mapping:
+    name: str
+    instances: dict[str, Instance]
+    transformations: dict[str, Transformation]
+    connectors: list[Connector]
+    variables: dict[str, Variable]
+
+    def inputs(self, instance: str) -> list[Connector]:
+        return [c for c in self.connectors if c.to_instance == instance]
+
+    def outputs(self, instance: str) -> list[Connector]:
+        return [c for c in self.connectors if c.from_instance == instance]
+
+    def targets(self) -> list[Instance]:
+        return [i for i in self.instances.values() if i.type == TARGET_INSTANCE]
+
+
+@dataclass
+class Folder:
+    name: str
+    sources: dict[str, Table]
+    targets: dict[str, Table]
+    mappings: list[Mapping]
+
+
+def _int(value: str | None) -> int:
+    return int(value) if value else 0
+
+
+def _table(el: ET.Element, field_tag: str) -> Table:
+    return Table(
+        name=el.get("NAME"),
+        owner=el.get("OWNERNAME", ""),
+        fields=[
+            Field(
+                name=f.get("NAME"),
+                datatype=f.get("DATATYPE"),
+                precision=_int(f.get("PRECISION")),
+                scale=_int(f.get("SCALE")),
+                nullable=f.get("NULLABLE") != "NOTNULL",
+            )
+            for f in el.findall(field_tag)
+        ],
+    )
+
+
+def _transformation(el: ET.Element) -> Transformation:
+    return Transformation(
+        name=el.get("NAME"),
+        type=el.get("TYPE"),
+        ports=[
+            Port(
+                name=f.get("NAME"),
+                porttype=f.get("PORTTYPE"),
+                datatype=f.get("DATATYPE"),
+                precision=_int(f.get("PRECISION")),
+                scale=_int(f.get("SCALE")),
+                expression=f.get("EXPRESSION"),
+                expression_type=f.get("EXPRESSIONTYPE"),
+                group=f.get("GROUP"),
+                ref_field=f.get("REF_FIELD"),
+                sort_key=f.get("ISSORTKEY") == "YES",
+                sort_descending=f.get("SORTDIRECTION") == "DESCENDING",
+            )
+            for f in el.findall("TRANSFORMFIELD")
+        ],
+        attributes={a.get("NAME"): a.get("VALUE", "") for a in el.findall("TABLEATTRIBUTE")},
+        groups=[
+            Group(name=g.get("NAME"), type=g.get("TYPE"), expression=g.get("EXPRESSION"))
+            for g in el.findall("GROUP")
+        ],
+        field_dependencies={
+            d.get("INPUTFIELD"): d.get("OUTPUTFIELD") for d in el.iter("FIELDDEPENDENCY")
+        },
+    )
+
+
+def _mapping(el: ET.Element, shared: dict[str, Transformation]) -> Mapping:
+    local = {t.get("NAME"): _transformation(t) for t in el.findall("TRANSFORMATION")}
+    instances = {
+        i.get("NAME"): Instance(
+            name=i.get("NAME"),
+            type=i.get("TYPE"),
+            ref=i.get("TRANSFORMATION_NAME"),
+            associated_sources=[a.get("NAME") for a in i.findall("ASSOCIATED_SOURCE_INSTANCE")],
+        )
+        for i in el.findall("INSTANCE")
+    }
+    # Instance names can differ from the object they instantiate (e.g. a second copy
+    # of SQ_X named SQ_X1), so transformations are re-keyed by instance name. Reusable
+    # transformations live at folder level.
+    transformations = {
+        i.name: local.get(i.ref) or shared[i.ref]
+        for i in instances.values()
+        if i.type not in (SOURCE_INSTANCE, TARGET_INSTANCE)
+    }
+    return Mapping(
+        name=el.get("NAME"),
+        instances=instances,
+        transformations=transformations,
+        connectors=[
+            Connector(
+                from_instance=c.get("FROMINSTANCE"),
+                from_field=c.get("FROMFIELD"),
+                to_instance=c.get("TOINSTANCE"),
+                to_field=c.get("TOFIELD"),
+            )
+            for c in el.findall("CONNECTOR")
+        ],
+        variables={
+            v.get("NAME"): Variable(
+                name=v.get("NAME"),
+                datatype=v.get("DATATYPE"),
+                default=v.get("DEFAULTVALUE", ""),
+            )
+            for v in el.findall("MAPPINGVARIABLE")
+        },
+    )
+
+
+def parse(path: str) -> list[Folder]:
+    root = ET.parse(path).getroot()
+    folders = []
+    for f in root.iter("FOLDER"):
+        shared = {t.get("NAME"): _transformation(t) for t in f.findall("TRANSFORMATION")}
+        folders.append(
+            Folder(
+                name=f.get("NAME"),
+                sources={s.get("NAME"): _table(s, "SOURCEFIELD") for s in f.findall("SOURCE")},
+                targets={t.get("NAME"): _table(t, "TARGETFIELD") for t in f.findall("TARGET")},
+                mappings=[_mapping(m, shared) for m in f.findall("MAPPING")],
+            )
+        )
+    return folders

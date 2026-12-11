@@ -41,6 +41,10 @@ Answered through the agent's multiple-choice interview (the recommended option, 
 
 > yes start step 1
 
+### 5. Step 2
+
+> seems good, commit and start step 2
+
 ## Where the agent got it wrong, and how it was caught
 
 | # | What the agent did | How it was caught | Fix |
@@ -59,3 +63,6 @@ Answered through the agent's multiple-choice interview (the recommended option, 
    - Set up the venv and pinned `requirements.txt`.
    - Checked that `dbt run --help` lists `--no-version-check` in dbt-core 1.12.8.
    - Fetched the reference and built jaffle-shop green on DuckDB (46 pass).
+5. **Step 2, XML model.**
+   - Before writing the parser, the agent checked the exact element and attribute shapes in the export. This changed the plan: Union ports are paired through `FIELDDEPENDENCY` (explicit input->output), not by position, and Router output ports carry `REF_FIELD`.
+   - Wrote `pwc2dbt/model.py` (stdlib `ElementTree` -> dataclasses), with tests on a synthetic XML fixture plus sanity checks on the demo export.

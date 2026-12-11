@@ -1,6 +1,6 @@
 PY := .venv/bin/python
 
-.PHONY: setup reference test
+.PHONY: setup reference test lint
 
 setup:  ## create the venv and install pinned dependencies
 	python3 -m venv .venv
@@ -11,3 +11,7 @@ reference:  ## clone jaffle-shop, copy raw CSVs as seeds, build the reference Du
 
 test:
 	$(PY) -m pytest -q
+
+lint:
+	.venv/bin/ruff check pwc2dbt tests
+	.venv/bin/ruff format --check pwc2dbt tests
