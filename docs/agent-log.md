@@ -125,6 +125,12 @@ While the agent worked, I pasted: variable ports are pasted into every reader (e
 
 > commit this, then start with the hypothesis fuzzer
 
+### 23. Mutation testing
+
+> yes
+
+(to committing the fuzzer and then running mutmut once on `expr.py` and `emit.py`)
+
 ## Where the agent got it wrong, and how it was caught
 
 | # | What the agent did | How it was caught | Fix |
@@ -223,3 +229,4 @@ While the agent worked, I pasted: variable ports are pasted into every reader (e
     - Demo diff reports unchanged.
 15. **Variables, stateful patterns, empty aggregates, fresh reference data.** All fixed with tests that fail on the old code; `make check` runs the whole chain. Demo diff reports unchanged.
 16. **Fuzzer.** A typed Hypothesis generator over the translator's functions and operators, plus arbitrary text for the parser. The property was relaxed from "always binds" to "binds unless it contains a TODO" (the user's), after the fuzzer showed an untyped `null` placeholder fails inside overloaded functions; Jinja rendering stays strict, since a broken template fails the whole dbt project.
+17. **Mutation testing.** mutmut on `expr.py` and `emit.py` with the deterministic tests: 77% killed. The survivors were sorted by script into message-only, string and logic changes, and the logic ones were read one by one; about 25 showed untested behaviour and got tests (no new bug: each mutant was a bug that would have shipped silently). 85% killed after. Two of the new tests first missed their mutant (`SUBSTR(a, 1, 2)` still became a TODO under the `or` mutant; the `OR` test only covered the first argument), caught by rerunning mutmut, not by trusting the tests.

@@ -1,7 +1,7 @@
 PYTHON ?= python3
 PY := .venv/bin/python
 
-.PHONY: setup reference convert build diff corrected test lint check
+.PHONY: setup reference convert build diff corrected test lint check mutation
 
 setup:  ## create the venv and install pinned dependencies
 	$(PYTHON) -m venv .venv
@@ -37,3 +37,9 @@ lint:
 
 # Everything the reference tests read, rebuilt from the current code, then all tests.
 check: .work/reference.duckdb convert build diff corrected test lint  ## the full verification
+
+# One-off measure of test strength (about 4 minutes on 12 cores); config in setup.cfg.
+mutation:  ## mutation-test expr.py and emit.py against the deterministic tests
+	rm -rf .work/mutants
+	.venv/bin/mutmut run --max-children $$(nproc)
+	.venv/bin/mutmut results | awk '{print $$NF}' | sort | uniq -c

@@ -6,7 +6,7 @@ import re
 import duckdb
 import pytest
 
-from pwc2dbt.emit import build_models, sql_type
+from pwc2dbt.emit import build_models, ident, sql_type
 from pwc2dbt.expr import TODO, WARNING
 from pwc2dbt.model import parse
 
@@ -425,7 +425,7 @@ def test_mapplet_instance_is_todo_not_a_crash(tmp_path):
     assert has_issue(model, TODO, "MPLT", "transformation type 'Mapplet' is not supported")
 
 
-def _folder(tmp_path, *mappings):
+def _folder(tmp_path, *mappings, sessions=""):
     """One folder with several mappings (renamed m_1, m_2, ...) and all their definitions."""
     xmls = [m.xml() for m in mappings]
     bodies = [
@@ -439,6 +439,7 @@ def _folder(tmp_path, *mappings):
         '<POWERMART><REPOSITORY NAME="R"><FOLDER NAME="F">'
         + "".join(sorted(definitions))
         + "".join(bodies)
+        + sessions
         + "</FOLDER></REPOSITORY></POWERMART>"
     )
     return _convert(tmp_path, xml)
@@ -673,11 +674,13 @@ ORDERS = [  # (customer, order) - deliberately unsorted
 ]
 
 
-def _sequence_mapping(variables, with_sorter=True, o_type=STR, keys=("C", "O")):
-    """SQ -> [SRT by C, O] -> EXP(variables) -> T(C, O, SEQ)."""
+def _sequence_mapping(
+    variables, with_sorter=True, o_type=STR, keys=("C", "O"), out="v_SEQ", desc=(), attrs=None
+):
+    """SQ -> [SRT by C, O] -> EXP(variables) -> T(C, O, SEQ = out)."""
     exp_ports = [_port("C", "INPUT/OUTPUT"), _port("O", "INPUT/OUTPUT")]
     exp_ports += [_port(n, "LOCAL VARIABLE", dt, expr=e) for n, dt, e in variables]
-    exp_ports.append(_port("SEQ", "OUTPUT", "integer", expr="v_SEQ"))
+    exp_ports.append(_port("SEQ", "OUTPUT", "integer", expr=out))
     m = (
         Mapping()
         .source("RAW", C=STR, O=o_type)
@@ -686,8 +689,13 @@ def _sequence_mapping(variables, with_sorter=True, o_type=STR, keys=("C", "O")):
         .connect("EXP.C -> T.C", "EXP.O -> T.O", "EXP.SEQ -> T.SEQ")
     )
     if with_sorter:
-        ports = [_port(p, ISSORTKEY="YES") if p in keys else _port(p) for p in ("C", "O")]
-        m.t("SRT", "Sorter", ports)
+        ports = [
+            _port(p, ISSORTKEY="YES", SORTDIRECTION="DESCENDING" if p in desc else "ASCENDING")
+            if p in keys
+            else _port(p)
+            for p in ("C", "O")
+        ]
+        m.t("SRT", "Sorter", ports, attrs)
         m.connect("SQ_RAW.C -> SRT.C", "SQ_RAW.O -> SRT.O", "SRT.C -> EXP.C", "SRT.O -> EXP.O")
     else:
         m.connect("SQ_RAW.C -> EXP.C", "SQ_RAW.O -> EXP.O")
@@ -856,3 +864,157 @@ def test_oracle_number_without_precision_is_double_not_integer():
     # that is Double's display precision, not NUMBER(15,0).
     assert sql_type("number", 15, 0) == "double"
     assert sql_type("number(p,s)", 12, 2) == "decimal(12, 2)"
+
+
+# --- gaps found by mutation testing ------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "datatype, precision, scale, expected",
+    [
+        *((dt, 10, 0, "integer") for dt in ("integer", "small integer", "smallint", "int")),
+        ("bigint", 19, 0, "bigint"),
+        *((dt, 15, 0, "double") for dt in ("double", "float", "real")),
+        ("date/time", 29, 9, "timestamp"),
+        ("numeric", 10, 2, "decimal(10, 2)"),
+        ("decimal", 40, 2, "decimal(38, 2)"),
+        ("decimal", 0, 0, "double"),
+        ("blob", 1, 0, None),
+    ],
+)
+def test_sql_type(datatype, precision, scale, expected):
+    assert sql_type(datatype, precision, scale) == expected
+
+
+@pytest.mark.parametrize(
+    "name, expected",
+    [("ID", "id"), ("Order", '"order"'), ("MY COL", '"my col"'), ("1X", '"1x"'), ('A"B', '"a""b"')],
+)
+def test_identifiers_are_lower_cased_and_quoted_only_when_needed(name, expected):
+    assert ident(name) == expected
+
+
+def _prefix_session(mapping, prefix):
+    attr = _attr("Table Name Prefix", prefix)
+    return (
+        f'<SESSION NAME="s" MAPPINGNAME="{mapping}">'
+        f'<SESSTRANSFORMATIONINST SINSTANCENAME="STG">{attr}</SESSTRANSFORMATIONINST></SESSION>'
+    )
+
+
+@pytest.mark.parametrize(
+    "session, linked, by_name_only",
+    [
+        (_prefix_session("m_1", "RAW"), True, False),  # the writer's session: same schema
+        (_prefix_session("m_1", "DW"), False, False),
+        (_prefix_session("m_1", "$$SCHEMA"), True, True),  # unresolved: not a schema
+        (_prefix_session("m_2", "DW"), True, True),  # another mapping's session
+    ],
+)
+def test_session_table_name_prefix_is_the_writers_schema(tmp_path, session, linked, by_name_only):
+    writer = Mapping().source("RAW", ID=STR).target("STG", ID=STR).connect("SQ_RAW.ID -> STG.ID")
+    model = _folder(tmp_path, writer, _reader(), sessions=session)["t"]
+    assert ("{{ ref('stg') }}" in model.sql) == linked
+    assert has_issue(model, WARNING, "SQ_STG", "by table name only") == by_name_only
+
+
+def test_joiner_without_a_master_side_is_todo(tmp_path):
+    m = _join_mapping("Normal Join")
+    model = _convert(tmp_path, m.xml().replace("INPUT/OUTPUT/MASTER", "INPUT/OUTPUT"))["t"]
+    assert has_issue(model, TODO, "JNR", "joiner sides")
+
+
+def test_joiner_with_an_unknown_join_type_is_todo(tmp_path):
+    m = _join_mapping("Cross Join")
+    assert has_issue(generate(tmp_path, m)["t"], TODO, "JNR", "join type 'Cross Join'")
+
+
+def test_joiner_without_a_join_type_is_a_normal_join(tmp_path):
+    m = _join_mapping("Normal Join")
+    xml = m.xml().replace('<TABLEATTRIBUTE NAME="Join Type" VALUE="Normal Join"/>', "")
+    assert run(m, _convert(tmp_path, xml)["t"], **JOIN_DATA) == [("d1", "m1")]
+
+
+def test_source_qualifier_port_renaming_its_source_column(tmp_path):
+    m = _simple_mapping()
+    xml = (
+        m.xml()
+        .replace('<TRANSFORMFIELD NAME="ID"', '<TRANSFORMFIELD NAME="KEY"')
+        .replace('TOINSTANCE="SQ_RAW" TOFIELD="ID"', 'TOINSTANCE="SQ_RAW" TOFIELD="KEY"')
+        .replace('FROMINSTANCE="SQ_RAW" FROMFIELD="ID"', 'FROMINSTANCE="SQ_RAW" FROMFIELD="KEY"')
+    )
+    assert run(m, _convert(tmp_path, xml)["t"], raw=[("a",)]) == [("a",)]
+
+
+@pytest.mark.parametrize("value, todo", [("YES", True), ("NO", False)])
+def test_select_distinct_is_todo_only_when_set(tmp_path, value, todo):
+    distinct = _attr("Select Distinct", value)
+    override = f'<SESSTRANSFORMATIONINST SINSTANCENAME="SQ_RAW">{distinct}</SESSTRANSFORMATIONINST>'
+    model = _convert(tmp_path, _with_session(_simple_mapping(), instances=override))["t"]
+    assert has_issue(model, TODO, "SQ_RAW", "Select Distinct") == todo
+
+
+def test_source_qualifier_select_distinct_is_todo(tmp_path):
+    xml = (
+        _simple_mapping()
+        .xml()
+        .replace(
+            'TYPE="Source Qualifier">',
+            f'TYPE="Source Qualifier">{_attr("Select Distinct", "YES", "TABLEATTRIBUTE")}',
+        )
+    )
+    assert has_issue(_convert(tmp_path, xml)["t"], TODO, "SQ_RAW", "'Select Distinct'")
+
+
+def test_session_pre_sql_truncating_the_target_is_not_todo(tmp_path):
+    pre_sql = _attr("Pre SQL", "TRUNCATE TABLE T")
+    override = f'<SESSTRANSFORMATIONINST SINSTANCENAME="T">{pre_sql}</SESSTRANSFORMATIONINST>'
+    model = _convert(tmp_path, _with_session(_simple_mapping(), instances=override))["t"]
+    assert model.todos == 0
+
+
+def test_incremental_aggregation_is_todo(tmp_path):
+    xml = _with_session(_simple_mapping(), attributes=_attr("Incremental Aggregation", "YES"))
+    assert has_issue(_convert(tmp_path, xml)["t"], TODO, "s_T", "incremental aggregation")
+
+
+@pytest.mark.parametrize(
+    "attrs, expected",
+    [
+        # C descending: NULLs sort high, so they come first
+        (None, {(None, "0"): 1, ("b", "3"): 2, ("b", "4"): 3, ("a", "1"): 5}),
+        ({"Null Treated Low": "YES"}, {("b", "3"): 1, ("a", "1"): 4, (None, "0"): 6}),
+    ],
+)
+def test_row_order_follows_descending_keys_and_null_treatment(tmp_path, attrs, expected):
+    counter = [("v_SEQ", "integer", "IIF(TRUE, v_SEQ + 1, 0)")]
+    m = _sequence_mapping(counter, desc=("C",), attrs=attrs)
+    rows = run(m, generate(tmp_path, m)["t"], raw=[*ORDERS, (None, "0")])
+    seq = {(c, o): s for c, o, s in rows}
+    assert {k: seq[k] for k in expected} == expected
+
+
+def test_variables_after_a_running_value_are_evaluated(tmp_path):
+    variables = [
+        ("v_RUN", "integer", "IIF(TRUE, v_RUN + 1, 0)"),
+        ("v_TEN", "integer", "v_RUN * 10"),
+        ("v_SEQ", "integer", "v_TEN + 1"),
+    ]
+    m = _sequence_mapping(variables)
+    assert [s for *_, s in _seq(m, generate(tmp_path, m)["t"])] == [11, 21, 31, 41, 51]
+
+
+def test_plain_copy_next_to_previous_row_logic_reads_the_current_row(tmp_path):
+    variables = [
+        ("v_SEQ", "integer", "IIF(v_PREV = C, v_SEQ + 1, 1)"),
+        ("v_PREV", "string", "C"),
+        ("v_COPY", "string", "O"),
+    ]
+    m = _sequence_mapping(variables, out="v_COPY")
+    assert [s for *_, s in _seq(m, generate(tmp_path, m)["t"])] == [1, 2, 3, 4, 5]
+
+
+def test_comparison_in_an_output_port_after_the_assignment_is_warned(tmp_path):
+    m = _sequence_mapping([("v_PREV", "string", "C")], out="IIF(v_PREV = C, 1, 0)")
+    model = generate(tmp_path, m)["t"]
+    assert has_issue(model, WARNING, "EXP", "SEQ compares v_PREV with C")

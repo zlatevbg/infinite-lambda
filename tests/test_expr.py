@@ -269,3 +269,75 @@ def test_literal_with_jinja_delimiters_keeps_its_value_after_dbt_renders_it():
     text = "'{{ a }} {% b %} {# c #}'"
     rendered = jinja2.Environment().from_string(sql(text)).render()
     assert run(rendered) == "{{ a }} {% b %} {# c #}"
+
+
+# --- gaps found by mutation testing ------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("IIF(1 = 1 OR 1 = 0, 1, 0)", 1),
+        ("IIF(1 = 0, FALSE, 1 = 0 OR 1 = 1)", True),
+        ("(1 = 0 OR 1 = 1) AND 1 = 1", True),
+    ],
+)
+def test_or_inside_function_arguments_and_parentheses(text, expected):
+    assert run(sql(text)) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "DECODE(TYPE, 'a', 'DD')",  # three arguments ending in a date part: not DATE_DIFF
+        "MAX(COUNT(PRICE))",  # nested aggregate
+        "UPPER(TYPE, TYPE)",
+        "TO_CHAR(PRICE, '99')",
+        "TRUNC(ORDERED_AT, 'SS')",
+    ],
+)
+def test_unsupported_call_shapes_are_todo(text):
+    t = tr()
+    t.translate(text)
+    assert [i.kind for i in t.issues] == [TODO]
+
+
+def test_aggregate_of_a_scalar_function_is_not_a_nested_aggregate():
+    t = tr()
+    assert t.translate("SUM(ABS(PRICE))") == "sum(abs(price))"
+    assert t.issues == []
+
+
+def test_trim_characters_and_negative_trunc_precision():
+    assert run(sql("LTRIM('xxab', 'x')")) == "ab"
+    assert run(sql("TRUNC(1234.5, -2)")) == 1200
+
+
+@pytest.mark.parametrize(
+    "value1, default",
+    [
+        *((v, "''") for v in ("UPPER(TYPE)", "TO_CHAR(PRICE)", "TYPE || 'x'")),
+        *((v, "0") for v in ("PRICE + 1", "-PRICE", "ABS(PRICE)", "TRUNC(PRICE)", "1.5")),
+        ("IIF(1 = 1, UPPER(TYPE), PRICE)", "''"),  # the first branch whose type is known
+        ("IIF(1 = 1, A, PRICE)", "0"),
+        # dates default to NULL, known: no warning
+        *((v, "null") for v in ("SYSDATE", "TRUNC(ORDERED_AT)", "TO_DATE(TYPE)", "$$RUN_DATE")),
+    ],
+)
+def test_iif_without_false_value_defaults_by_the_type_of_any_expression(value1, default):
+    t = tr()
+    assert t.translate(f"IIF(1 = 0, {value1})").endswith(f" else {default} end")
+    assert t.issues == []
+
+
+def test_refs_reach_through_unary_operators():
+    assert refs(parse("-A + NOT B")) == {"A", "B"}
+
+
+def test_percent_in_a_date_format_is_literal():
+    assert date_format("YYYY%") == ("%Y%%", [])
+
+
+def test_issue_text_names_the_instance_when_known():
+    assert str(Issue(TODO, "EXP", "x")) == "TODO(converter): EXP: x"
+    assert str(Issue(TODO, "", "x")) == "TODO(converter): x"
