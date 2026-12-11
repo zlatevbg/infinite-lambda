@@ -7,6 +7,7 @@ import duckdb
 import pytest
 
 from pwc2dbt.emit import build_models, sql_type
+from pwc2dbt.expr import TODO, WARNING
 from pwc2dbt.model import parse
 
 STR = ("varchar2", 50, 0)
@@ -130,6 +131,12 @@ def run(mapping, model, **tables):
     return sorted(con.sql(sql).fetchall(), key=repr)
 
 
+def has_issue(model, kind, instance, text):
+    return any(
+        i.kind == kind and i.instance == instance and text in i.message for i in model.issues
+    )
+
+
 # --- tests -------------------------------------------------------------------------
 
 
@@ -239,7 +246,7 @@ def test_aggregator_groups_and_flags_pass_through_ports(tmp_path):
         ("a", 3, 1, "p"),
         ("b", 5, 1, "q"),
     ]
-    assert any("X is neither grouped nor aggregated" in i for i in model.issues)
+    assert has_issue(model, WARNING, "AGG", "X is neither grouped nor aggregated")
 
 
 def _aggregator_with(expr):
@@ -265,14 +272,14 @@ def test_aggregator_expression_on_an_ungrouped_port_reads_one_row_of_the_group(t
     m = _aggregator_with("V * 2")
     model = generate(tmp_path, m)["t"]
     assert [(g, float(o)) for g, o in run(m, model, raw=[("a", "4")])] == [("a", 8)]
-    assert any("OUT reads ungrouped ['V']: any_value()" in i for i in model.issues)
+    assert has_issue(model, WARNING, "AGG", "OUT reads ungrouped ['V']: any_value()")
 
 
 def test_aggregator_mixing_aggregate_and_ungrouped_port_is_todo(tmp_path):
     m = _aggregator_with("SUM(V) + V")
     model = generate(tmp_path, m)["t"]
     assert run(m, model, raw=[("a", "4")]) == [("a", None)]
-    assert any(i.startswith("TODO(converter): AGG: OUT mixes aggregates") for i in model.issues)
+    assert has_issue(model, TODO, "AGG", "OUT mixes aggregates")
 
 
 def _router_mapping(connect_default):
@@ -330,7 +337,7 @@ def test_unconnected_router_default_drops_rows_with_a_warning(tmp_path):
     model = generate(tmp_path, m)["t"]
     rows = run(m, model, raw=[("4",), (None,)])
     assert rows == []
-    assert any("DEFAULT group is unconnected" in i for i in model.issues)
+    assert has_issue(model, WARNING, "RTR", "DEFAULT group is unconnected")
 
 
 def test_sorter_distinct(tmp_path):
@@ -381,34 +388,76 @@ def test_same_table_loaded_by_two_target_instances_gives_two_models(tmp_path):
     m.connect("SQ_RAW.ID -> T_A.ID", "SQ_RAW.ID -> T_B.ID")
     models = generate(tmp_path, m)
     assert set(models) == {"t", "t__t_b"}
-    assert any("loaded by more than one target instance" in i for i in models["t__t_b"].issues)
+    assert has_issue(models["t__t_b"], WARNING, "T_B", "loaded by more than one target instance")
 
 
 def test_mapplet_instance_is_todo_not_a_crash(tmp_path):
     m = Mapping().source("RAW", ID=STR).target("T", ID=STR)
     m.connect("SQ_RAW.ID -> MPLT.ID", "MPLT.ID -> T.ID")
-    mapplet = '<INSTANCE NAME="MPLT" TRANSFORMATION_NAME="mplt_X" TYPE="MAPPLET"/>'
+    # as PowerCenter exports it (both TYPE and TRANSFORMATION_TYPE)
+    mapplet = (
+        '<INSTANCE NAME="MPLT" TRANSFORMATION_NAME="mplt_X"'
+        ' TRANSFORMATION_TYPE="Mapplet" TYPE="MAPPLET"/>'
+    )
     path = tmp_path / "m.xml"
     path.write_text(m.xml().replace("<CONNECTOR", mapplet + "<CONNECTOR", 1))
     (folder,) = parse(str(path))
     (model,) = build_models(folder)
     assert run(m, model, raw=[("a",)]) == [(None,)]
-    assert any("transformation type 'MAPPLET' is not supported" in i for i in model.issues)
+    assert has_issue(model, TODO, "MPLT", "transformation type 'Mapplet' is not supported")
 
 
 def test_source_that_another_mapping_writes_becomes_ref(tmp_path):
-    # STG is both read here and written by this folder (instance STG_OUT)
-    m = Mapping().source("STG", ID=STR).target("STG", "STG_OUT", ID=STR).target("T", ID=STR)
-    m.connect("SQ_STG.ID -> T.ID")
-    sql = generate(tmp_path, m)["t"].sql
-    assert "{{ ref('stg') }}" in sql and "source(" not in sql
+    writer = Mapping().source("RAW", ID=STR).target("STG", ID=STR).connect("SQ_RAW.ID -> STG.ID")
+    reader = Mapping().source("STG", ID=STR).target("T", ID=STR).connect("SQ_STG.ID -> T.ID")
+    # one folder, two mappings: the reader's MAPPING element added to the writer's export
+    body = re.search(r"<MAPPING .*</MAPPING>", reader.xml()).group(0).replace("m_T", "m_READ")
+    xml = writer.xml().replace("</MAPPING>", "</MAPPING>" + body, 1)
+    definitions = _table("SOURCE", "STG", {"ID": STR}) + _table("TARGET", "T", {"ID": STR})
+    xml = xml.replace("<MAPPING", definitions + "<MAPPING", 1)
+    path = tmp_path / "m.xml"
+    path.write_text(xml)
+    (folder,) = parse(str(path))
+    models = {m.name: m for m in build_models(folder)}
+    assert "{{ ref('stg') }}" in models["t"].sql and "source(" not in models["t"].sql
+
+
+def test_table_the_same_mapping_reads_and_writes_stays_a_source(tmp_path):
+    # RAW.CUSTOMERS -> DW.CUSTOMERS in one mapping: ref() would make the model read itself
+    m = Mapping().source("CUSTOMERS", ID=STR).target("CUSTOMERS", "CUSTOMERS_OUT", ID=STR)
+    m.connect("SQ_CUSTOMERS.ID -> CUSTOMERS_OUT.ID")
+    sql = generate(tmp_path, m)["customers"].sql
+    assert "{{ source('raw', 'customers') }}" in sql and "ref(" not in sql
 
 
 def test_unconnected_target_field_is_null_with_warning(tmp_path):
     m = Mapping().source("RAW", ID=STR).target("T", ID=STR, EXTRA=STR).connect("SQ_RAW.ID -> T.ID")
     model = generate(tmp_path, m)["t"]
     assert run(m, model, raw=[("a",)]) == [("a", None)]
-    assert any("target field EXTRA is unconnected" in i for i in model.issues)
+    assert has_issue(model, WARNING, "T", "target field EXTRA is unconnected")
+
+
+def test_source_qualifier_sql_override_is_todo(tmp_path):
+    m = Mapping().source("RAW", ID=STR).target("T", ID=STR).connect("SQ_RAW.ID -> T.ID")
+    xml = m.xml().replace(
+        'TYPE="Source Qualifier">',
+        'TYPE="Source Qualifier"><TABLEATTRIBUTE NAME="Sql Query" VALUE="select 1"/>',
+    )
+    path = tmp_path / "m.xml"
+    path.write_text(xml)
+    (folder,) = parse(str(path))
+    (model,) = build_models(folder)
+    assert has_issue(model, TODO, "SQ_RAW", "'Sql Query' is not translated")
+
+
+def test_source_qualifier_without_an_associated_source_is_todo_not_a_crash(tmp_path):
+    m = Mapping().source("RAW", ID=STR).target("T", ID=STR).connect("SQ_RAW.ID -> T.ID")
+    path = tmp_path / "m.xml"
+    path.write_text(m.xml().replace('<ASSOCIATED_SOURCE_INSTANCE NAME="RAW"/>', ""))
+    (folder,) = parse(str(path))
+    (model,) = build_models(folder)
+    assert run(m, model, raw=[("a",)]) == [(None,)]
+    assert has_issue(model, TODO, "SQ_RAW", "reads 0 sources")
 
 
 def test_unsupported_transformation_is_todo_but_still_runs(tmp_path):
@@ -421,9 +470,7 @@ def test_unsupported_transformation_is_todo_but_still_runs(tmp_path):
     )
     model = generate(tmp_path, m)["t"]
     assert run(m, model, raw=[("a",)]) == [(None,)]
-    assert any(
-        "TODO(converter): LKP: transformation type 'Lookup Procedure'" in i for i in model.issues
-    )
+    assert has_issue(model, TODO, "LKP", "transformation type 'Lookup Procedure'")
 
 
 # --- stateful variable ports ------------------------------------------------------
@@ -437,7 +484,7 @@ ORDERS = [  # (customer, order) - deliberately unsorted
 ]
 
 
-def _sequence_mapping(variables, with_sorter=True, o_type=STR):
+def _sequence_mapping(variables, with_sorter=True, o_type=STR, keys=("C", "O")):
     """SQ -> [SRT by C, O] -> EXP(variables) -> T(C, O, SEQ)."""
     exp_ports = [_port("C", "INPUT/OUTPUT"), _port("O", "INPUT/OUTPUT")]
     exp_ports += [_port(n, "LOCAL VARIABLE", dt, expr=e) for n, dt, e in variables]
@@ -450,8 +497,8 @@ def _sequence_mapping(variables, with_sorter=True, o_type=STR):
         .connect("EXP.C -> T.C", "EXP.O -> T.O", "EXP.SEQ -> T.SEQ")
     )
     if with_sorter:
-        keys = [_port(p, ISSORTKEY="YES") for p in ("C", "O")]
-        m.t("SRT", "Sorter", keys)
+        ports = [_port(p, ISSORTKEY="YES") if p in keys else _port(p) for p in ("C", "O")]
+        m.t("SRT", "Sorter", ports)
         m.connect("SQ_RAW.C -> SRT.C", "SQ_RAW.O -> SRT.O", "SRT.C -> EXP.C", "SRT.O -> EXP.O")
     else:
         m.connect("SQ_RAW.C -> EXP.C", "SQ_RAW.O -> EXP.O")
@@ -478,7 +525,7 @@ def test_previous_row_idiom_gives_a_per_key_sequence(tmp_path):
         ("b", "4", 2),
         ("b", "5", 3),
     ]
-    assert not any("assigned C earlier" in i for i in model.issues)
+    assert not has_issue(model, WARNING, "EXP", "assigned C earlier")
 
 
 def test_assignment_before_comparison_is_a_global_counter_and_warned(tmp_path):
@@ -497,7 +544,7 @@ def test_assignment_before_comparison_is_a_global_counter_and_warned(tmp_path):
         ("b", "4", 4),
         ("b", "5", 5),
     ]
-    assert any("v_SEQ compares v_PREV with C" in i for i in model.issues)
+    assert has_issue(model, WARNING, "EXP", "v_SEQ compares v_PREV with C")
 
 
 def test_counter_restarts_at_init_when_condition_is_false(tmp_path):
@@ -530,16 +577,32 @@ def test_previous_row_value_on_the_first_row_is_the_initial_value(tmp_path):
     assert [s for _, _, s in _seq(m, model)] == [1, 0, 1, 0, 0]
 
 
+def test_counter_over_tied_sort_keys_numbers_each_group_once(tmp_path):
+    # sorted by C only (O is not a key): ties within C must still give 1..n, every
+    # window has to see the same row order
+    variables = [
+        ("v_SEQ", "integer", "IIF(v_PREV = C, v_SEQ + 1, 1)"),
+        ("v_PREV", "string", "C"),
+    ]
+    m = _sequence_mapping(variables, keys=("C",))
+    model = generate(tmp_path, m)["t"]
+    rows = [(f"c{i % 3}", str(i)) for i in range(3000)]
+    seqs = {}
+    for c, _, s in run(m, model, raw=rows):
+        seqs.setdefault(c, []).append(int(s))
+    assert {c: sorted(v) for c, v in seqs.items()} == {c: list(range(1, 1001)) for c in seqs}
+
+
 def test_previous_row_logic_without_a_sorter_is_todo(tmp_path):
     m = _sequence_mapping([("v_SEQ", "integer", "IIF(1 = 1, v_SEQ + 1, 1)")], with_sorter=False)
     model = generate(tmp_path, m)["t"]
-    assert any("needs a Sorter directly upstream" in i for i in model.issues)
+    assert has_issue(model, TODO, "EXP", "needs a Sorter directly upstream")
 
 
 def test_unrecognised_stateful_pattern_is_todo(tmp_path):
     m = _sequence_mapping([("v_SEQ", "integer", "v_SEQ * 2")])
     model = generate(tmp_path, m)["t"]
-    assert any(i.startswith("TODO(converter): EXP: variable port v_SEQ") for i in model.issues)
+    assert has_issue(model, TODO, "EXP", "variable port v_SEQ")
 
 
 def test_oracle_number_without_precision_is_double_not_integer():

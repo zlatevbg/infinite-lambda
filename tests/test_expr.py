@@ -1,7 +1,20 @@
 import duckdb
+import jinja2
 import pytest
 
-from pwc2dbt.expr import Binary, ExprError, Ref, Translator, Unary, date_format, parse, refs
+from pwc2dbt.expr import (
+    TODO,
+    WARNING,
+    Binary,
+    ExprError,
+    Issue,
+    Ref,
+    Translator,
+    Unary,
+    date_format,
+    parse,
+    refs,
+)
 
 TYPES = {
     "ORDERED_AT": "date/time",
@@ -72,7 +85,7 @@ def test_malformed_expression_becomes_todo():
     t = tr()
     out = t.translate("IIF(A, B")
     assert out.startswith("null /* TODO(converter): cannot parse expression")
-    assert t.issues
+    assert [i.kind for i in t.issues] == [TODO]
 
 
 # --- functions ---------------------------------------------------------------------
@@ -101,7 +114,7 @@ def test_iif_without_false_value_defaults_by_value1_type(value1, expected):
 def test_iif_without_false_value_of_unknown_type_is_flagged():
     t = tr()
     assert t.translate("IIF(A = 1, B)") == "case when a = 1 then b else null end"
-    assert t.issues
+    assert [i.kind for i in t.issues] == [WARNING]
 
 
 def test_string_literals_with_commas_and_quotes_survive():
@@ -141,7 +154,7 @@ def test_trunc_dispatches_on_argument_type():
 def test_trunc_of_unknown_type_is_flagged():
     t = tr()
     t.translate("TRUNC(SOMETHING)")
-    assert any("TRUNC argument type unknown" in i for i in t.issues)
+    assert any("TRUNC argument type unknown" in i.message for i in t.issues)
 
 
 def test_date_diff_is_date1_minus_date2_in_fractional_days():
@@ -182,7 +195,7 @@ def test_to_char_to_date_round_trip_truncates_to_day():
     t = tr()
     out = t.translate("TO_DATE(TO_CHAR(ORDERED_AT, 'DD-MM-YY'), 'DD-MM-YY')")
     assert out == "strptime(strftime(ordered_at, '%d-%m-%y'), '%d-%m-%y')"
-    assert any("2-digit year" in i for i in t.issues)
+    assert any("2-digit year" in i.message for i in t.issues)
     value = run(out.replace("ordered_at", "timestamp '2024-09-01 15:01:00'"))
     assert str(value) == "2024-09-01 00:00:00"
 
@@ -211,16 +224,42 @@ def test_unknown_function_is_todo_naming_it():
     t = tr()
     out = t.translate("LOOKUP(A, B)")
     assert out == "null /* TODO(converter): unsupported function LOOKUP/2 */"
-    assert t.issues == ["TODO(converter): unsupported function LOOKUP/2"]
+    assert t.issues == [Issue(TODO, "", "unsupported function LOOKUP/2")]
 
 
 def test_unknown_port_is_todo():
     assert "TODO(converter): unknown port MISSING" in sql("MISSING + 1")
 
 
-def test_numeric_parameter_without_default_renders_as_null():
-    import jinja2
+def rendered(text: str, params: dict, types: dict | None = None):
+    """Translate, render the dbt var() defaults with Jinja, and evaluate in DuckDB."""
+    t = Translator(resolve=resolve, datatype=(types or {}).get, params=params)
+    return run(jinja2.Template(t.translate(text)).render(var=lambda name, default: default))
 
-    t = Translator(resolve=resolve, params={"$$LIMIT": ("integer", "")})
-    rendered = jinja2.Template(t.translate("$$LIMIT + 1")).render(var=lambda name, default: default)
-    assert run(rendered) is None
+
+def test_numeric_parameter_without_default_renders_as_null():
+    assert rendered("$$LIMIT + 1", {"$$LIMIT": ("integer", "")}) is None
+
+
+def test_string_parameter_default_with_quotes_survives_jinja_and_sql():
+    value = """it's "x" \\ y"""
+    assert rendered("$$NAME", {"$$NAME": ("ntext", value)}) == value
+
+
+def test_concatenation_chain_keeps_null_semantics_and_grows_linearly():
+    assert run(sql("'a' || NULL || 'c'")) == "ac"
+    assert run(sql("NULL || NULL || NULL")) is None
+    twelve = " || ".join(f"P{i}" for i in range(12))
+    # nested pairwise CASEs doubled per operand: 155 KB for 12 operands
+    assert len(sql(twelve)) < 1000
+
+
+def test_datatype_family_ignores_letter_case():
+    # IIF without a false value returns '' for a string port, whatever case the type has
+    t = Translator(resolve={"S": "'x'"}.__getitem__, datatype={"S": "String"}.get)
+    assert run(t.translate("IIF(FALSE, S)")) == ""
+
+
+def test_session_time_variables_are_the_current_timestamp():
+    assert sql("SYSDATE") == "current_timestamp"
+    assert sql("SESSSTARTTIME") == "current_timestamp"

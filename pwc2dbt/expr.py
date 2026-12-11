@@ -3,7 +3,7 @@
 parse() builds a small AST; Translator.sql() renders it. Port references are resolved
 through a callback, so the caller decides what a name means (an upstream column, an
 inlined variable port, ...). Anything that cannot be translated faithfully is rendered
-as `null /* TODO(converter): ... */` and recorded in Translator.issues.
+as `null /* TODO(converter): ... */` and reported through Translator.on_issue.
 """
 
 from __future__ import annotations
@@ -13,10 +13,39 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 
-DATE_TYPES = {"date/time", "date", "timestamp"}
-STRING_TYPES = {"string", "nstring", "text", "ntext", "varchar2", "varchar", "char", "nchar"}
 TODO = "TODO(converter)"
 WARNING = "WARNING(converter)"
+
+STRING, NUMBER, DATE = "string", "number", "date"
+# PowerCenter transformation datatypes and the Oracle types of source/target definitions.
+_FAMILIES = {
+    **dict.fromkeys(
+        ("string", "nstring", "text", "ntext", "varchar2", "nvarchar2", "varchar", "char", "nchar"),
+        STRING,
+    ),
+    **dict.fromkeys(
+        ("decimal", "double", "integer", "bigint", "small integer", "smallint", "int", "real")
+        + ("float", "number", "number(p,s)", "numeric"),
+        NUMBER,
+    ),
+    **dict.fromkeys(("date/time", "date", "timestamp"), DATE),
+}
+
+
+def type_family(datatype: str | None) -> str | None:
+    """STRING, NUMBER or DATE for a datatype (any letter case); None if unknown."""
+    return _FAMILIES.get((datatype or "").lower())
+
+
+@dataclass(frozen=True)
+class Issue:
+    kind: str  # TODO (not translated) or WARNING (translated, but check it)
+    instance: str  # transformation instance; empty when raised outside a mapping
+    message: str
+
+    def __str__(self) -> str:
+        where = f"{self.instance}: " if self.instance else ""
+        return f"{self.kind}: {where}{self.message}"
 
 
 class ExprError(ValueError):
@@ -60,7 +89,11 @@ class Binary:
     right: object
 
 
-def walk(node):
+Node = Lit | Ref | Param | Call | Unary | Binary
+EQUALITY = {"=", "<>", "!=", "^="}
+
+
+def walk(node: Node | None):
     """Yield the node and all its descendants."""
     yield node
     match node:
@@ -74,7 +107,7 @@ def walk(node):
             yield from walk(right)
 
 
-def refs(node) -> set[str]:
+def refs(node: Node | None) -> set[str]:
     """Port names referenced anywhere in the expression."""
     return {n.name for n in walk(node) if isinstance(n, Ref)}
 
@@ -97,7 +130,7 @@ _TOKEN = re.compile(
 _BINARY = [
     {"OR"},
     {"AND"},
-    {"=", "<>", "!=", "^="},
+    EQUALITY,
     {"<", "<=", ">", ">="},
     {"||"},
     {"+", "-"},
@@ -182,7 +215,7 @@ class _Parser:
         raise ExprError(f"unexpected {tok!r}")
 
 
-def parse(text: str):
+def parse(text: str) -> Node:
     return _Parser(text).parse()
 
 
@@ -249,6 +282,8 @@ _DATE_PARTS = {
     **dict.fromkeys(("SS", "SSSS"), "second"),
 }
 _PART_SECONDS = {"day": 86400, "hour": 3600, "minute": 60, "second": 1}
+# Built-in variables: the session's start time in PowerCenter, the query's in DuckDB.
+_BUILTINS = {"SYSDATE": "current_timestamp", "SESSSTARTTIME": "current_timestamp"}
 
 
 @dataclass
@@ -258,12 +293,23 @@ class Translator:
     resolve:  port name -> SQL (raises KeyError for an unknown port)
     datatype: port name -> PowerCenter datatype, if known
     params:   $$NAME -> (datatype, default value)
+    on_issue: called with (kind, message); by default issues are collected in .issues
     """
 
     resolve: Callable[[str], str]
     datatype: Callable[[str], str | None] = lambda _name: None
     params: dict[str, tuple[str, str]] = field(default_factory=dict)
-    issues: list[str] = field(default_factory=list)
+    on_issue: Callable[[str, str], None] | None = None
+    issues: list[Issue] = field(default_factory=list)
+
+    def report(self, kind: str, message: str) -> None:
+        if self.on_issue is None:
+            self.issues.append(Issue(kind, "", message))
+        else:
+            self.on_issue(kind, message)
+
+    def warn(self, message: str) -> None:
+        self.report(WARNING, message)
 
     def translate(self, text: str) -> str:
         try:
@@ -273,29 +319,32 @@ class Translator:
 
     def todo(self, message: str) -> str:
         """Record an untranslatable construct; returns a NULL placeholder with a comment."""
-        self.issues.append(f"{TODO}: {message}")
+        self.report(TODO, message)
         return f"null /* {TODO}: {message.replace('*/', '* /')} */"
 
-    def type_of(self, node) -> str | None:
+    def type_of(self, node: Node) -> str | None:
+        """STRING / NUMBER / DATE of an expression, when it can be told."""
         match node:
             case Ref(name):
-                return self.datatype(name)
+                return type_family(self.datatype(name))
             case Param(name) if name in self.params:
-                return self.params[name][0]
+                return type_family(self.params[name][0])
             case Lit(text) if text.startswith("'"):
-                return "string"
+                return STRING
             case Lit(text) if text[0].isdigit() or text[0] == ".":
-                return "decimal"
+                return NUMBER
             case Call("TO_DATE", _):
-                return "date/time"
-            case Call("TRUNC", (arg, *_)) if self.type_of(arg) in DATE_TYPES:
-                return "date/time"
+                return DATE
+            case Call("TRUNC", (arg, *_)) if self.type_of(arg) == DATE:
+                return DATE
         return None
 
-    def sql(self, node) -> str:
+    def sql(self, node: Node) -> str:
         match node:
             case Lit(text):
                 return text
+            case Ref(name) if name in _BUILTINS:
+                return _BUILTINS[name]
             case Ref(name):
                 try:
                     return self.resolve(name)
@@ -307,19 +356,21 @@ class Translator:
                 return f"not {self._wrap(operand)}"
             case Unary(op, operand):
                 return f"{op}{self._wrap(operand)}"
-            case Binary("||", left, right):
-                # PowerCenter's || ignores a NULL operand but returns NULL when both are NULL;
-                # concat() alone would return '' for the latter.
-                a, b = self.sql(left), self.sql(right)
-                return f"case when {a} is null and {b} is null then null else concat({a}, {b}) end"
+            case Binary("||"):
+                # PowerCenter's || ignores NULL operands but returns NULL when all are NULL;
+                # concat() alone would return ''. A chain is flattened so each operand is
+                # written twice, not once per nesting level.
+                parts = [self.sql(n) for n in _concat_operands(node)]
+                all_null = " and ".join(f"{p} is null" for p in parts)
+                return f"case when {all_null} then null else concat({', '.join(parts)}) end"
             case Binary(op, left, right):
-                op = "<>" if op in ("!=", "^=") else op
+                op = "<>" if op in EQUALITY - {"="} else op
                 return f"{self._wrap(left)} {op.lower()} {self._wrap(right)}"
             case Call(name, args):
                 return self._call(name, args)
-        raise ExprError(f"unknown node {node!r}")
+        raise AssertionError(f"unknown node {node!r}")
 
-    def _wrap(self, node) -> str:
+    def _wrap(self, node: Node) -> str:
         text = self.sql(node)
         return f"({text})" if isinstance(node, Binary | Unary) else text
 
@@ -328,7 +379,8 @@ class Translator:
             return self.todo(f"undeclared parameter {name}")
         datatype, default = self.params[name]
         var = name.removeprefix("$$").lower()
-        if datatype in DATE_TYPES:
+        family = type_family(datatype)
+        if family == DATE:
             try:
                 iso = datetime.strptime(default, "%m/%d/%Y %H:%M:%S").isoformat(sep=" ")
             except ValueError:
@@ -336,9 +388,15 @@ class Translator:
                     f"parameter {name} default {default!r} is not MM/DD/YYYY HH24:MI:SS"
                 )
             return f'cast(\'{{{{ var("{var}", "{iso}") }}}}\' as timestamp)'
-        if datatype in ("string", "nstring", "text"):
-            return f'\'{{{{ var("{var}", "{default}") }}}}\''
-        return f'{{{{ var("{var}", "{default or "null"}") }}}}'
+        if family == STRING:
+            # the default is a Jinja string literal inside a SQL string literal
+            quoted = default.replace("\\", "\\\\").replace('"', '\\"').replace("'", "''")
+            return f'\'{{{{ var("{var}", "{quoted}") }}}}\''
+        if not re.fullmatch(r"[-+]?(\d+\.?\d*|\.\d+)", default):
+            if default:
+                return self.todo(f"parameter {name} default {default!r} is not a number")
+            default = "null"
+        return f'{{{{ var("{var}", "{default}") }}}}'
 
     def _call(self, name: str, args: tuple) -> str:
         n = len(args)
@@ -362,19 +420,15 @@ class Translator:
             return self._date_string(name, args)
         return self.todo(f"unsupported function {name}/{n}")
 
-    def _iif_default(self, value1) -> str:
+    def _iif_default(self, value1: Node) -> str:
         """IIF(cond, value1) returns 0 / '' / NULL on FALSE, by value1's datatype."""
-        datatype = self.type_of(value1)
-        if datatype in DATE_TYPES:
-            return "null"
-        if datatype in STRING_TYPES:
-            return "''"
-        if datatype is not None:
-            return "0"
-        self.issues.append("IIF without a false value and unknown value type: emitted NULL")
-        return "null"
+        family = self.type_of(value1)
+        if family is None:
+            self.warn("IIF without a false value and unknown value type: emitted NULL")
+        return {STRING: "''", NUMBER: "0"}.get(family, "null")
 
-    def _format_arg(self, node) -> str | None:
+    @staticmethod
+    def _format_arg(node: Node) -> str | None:
         """Value of a string-literal argument (formats must be literals to translate)."""
         if isinstance(node, Lit) and node.sql.startswith("'"):
             return node.sql[1:-1].replace("''", "'")
@@ -383,14 +437,14 @@ class Translator:
     def _trunc(self, args: tuple) -> str:
         arg_type = self.type_of(args[0])
         value = self.sql(args[0])
-        if arg_type in DATE_TYPES:
+        if arg_type == DATE:
             fmt = self._format_arg(args[1]) if len(args) == 2 else "DD"
             part = _DATE_PARTS.get((fmt or "").upper())
             if part is None or part == "second":
                 return self.todo(f"TRUNC(date) with format {fmt!r}")
             return f"date_trunc('{part}', {value})"
         if arg_type is None:
-            self.issues.append(f"TRUNC argument type unknown, assumed numeric: {value}")
+            self.warn(f"TRUNC argument type unknown, assumed numeric: {value}")
         return f"trunc({', '.join([value, *map(self.sql, args[1:])])})"
 
     def _date_diff(self, date1, date2, fmt_node) -> str:
@@ -405,7 +459,7 @@ class Translator:
 
     def _date_string(self, name: str, args: tuple) -> str:
         value = self.sql(args[0])
-        if name == "TO_CHAR" and self.type_of(args[0]) not in DATE_TYPES:
+        if name == "TO_CHAR" and self.type_of(args[0]) != DATE:
             if len(args) == 2:
                 return self.todo("TO_CHAR(number, format)")
             return f"cast({value} as varchar)"
@@ -416,6 +470,13 @@ class Translator:
             strf, notes = date_format(fmt)
         except ExprError as e:
             return self.todo(f"{name}: {e}")
-        self.issues.extend(notes)
+        for note in notes:
+            self.warn(note)
         func = "strftime" if name == "TO_CHAR" else "strptime"
         return f"{func}({value}, '{strf}')"
+
+
+def _concat_operands(node: Node) -> list[Node]:
+    if isinstance(node, Binary) and node.op == "||":
+        return _concat_operands(node.left) + _concat_operands(node.right)
+    return [node]

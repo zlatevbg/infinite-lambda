@@ -146,11 +146,18 @@ srt_by_customer as (
     from exp_orders_calc
 ),
 
+exp_customer_order_num__rows as (
+    select
+        srt_by_customer.*,
+        row_number() over (order by srt_by_customer.customer_id asc nulls first, srt_by_customer.ordered_at_day asc nulls first, srt_by_customer.order_id asc nulls first) as __rn
+    from srt_by_customer
+),
+
 exp_customer_order_num__groups as (
     select
         srt_by_customer.*,
-        sum(case when coalesce((srt_by_customer.customer_id) = srt_by_customer.customer_id, false) then 0 else 1 end) over (order by srt_by_customer.customer_id asc nulls first, srt_by_customer.ordered_at_day asc nulls first, srt_by_customer.order_id asc nulls first rows between unbounded preceding and current row) as __restarts_v_order_sequence
-    from srt_by_customer
+        sum(case when coalesce((srt_by_customer.customer_id) = srt_by_customer.customer_id, false) then 0 else 1 end) over (order by srt_by_customer.__rn) as __restarts_v_order_sequence
+    from exp_customer_order_num__rows as srt_by_customer
 ),
 
 exp_customer_order_num as (
@@ -166,7 +173,7 @@ exp_customer_order_num as (
         srt_by_customer.order_cost_cl as order_cost,
         srt_by_customer.has_food_items_cl as has_food_items,
         srt_by_customer.has_drink_items_cl as has_drink_items,
-        (case when srt_by_customer.__restarts_v_order_sequence = 0 then 1 * row_number() over (partition by srt_by_customer.__restarts_v_order_sequence order by srt_by_customer.customer_id asc nulls first, srt_by_customer.ordered_at_day asc nulls first, srt_by_customer.order_id asc nulls first) else 1 + 1 * (row_number() over (partition by srt_by_customer.__restarts_v_order_sequence order by srt_by_customer.customer_id asc nulls first, srt_by_customer.ordered_at_day asc nulls first, srt_by_customer.order_id asc nulls first) - 1) end) as customer_order_number
+        (case when srt_by_customer.__restarts_v_order_sequence = 0 then 1 * row_number() over (partition by srt_by_customer.__restarts_v_order_sequence order by srt_by_customer.__rn) else 1 + 1 * (row_number() over (partition by srt_by_customer.__restarts_v_order_sequence order by srt_by_customer.__rn) - 1) end) as customer_order_number
     from exp_customer_order_num__groups as srt_by_customer
 )
 

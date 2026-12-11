@@ -110,8 +110,9 @@ class Instance:
     """A node of the mapping graph. `ref` is the instantiated object's name."""
 
     name: str
-    type: str  # SOURCE / TARGET / TRANSFORMATION
+    type: str  # SOURCE / TARGET / TRANSFORMATION / MAPPLET
     ref: str
+    transformation_type: str = ""  # e.g. Expression, Mapplet, Source Definition
     associated_sources: list[str] = field(default_factory=list)  # Source Qualifier only
 
 
@@ -207,6 +208,7 @@ def _mapping(el: ET.Element, shared: dict[str, Transformation]) -> Mapping:
             name=i.get("NAME"),
             type=i.get("TYPE"),
             ref=i.get("TRANSFORMATION_NAME"),
+            transformation_type=i.get("TRANSFORMATION_TYPE", ""),
             associated_sources=[a.get("NAME") for a in i.findall("ASSOCIATED_SOURCE_INSTANCE")],
         )
         for i in el.findall("INSTANCE")
@@ -215,8 +217,11 @@ def _mapping(el: ET.Element, shared: dict[str, Transformation]) -> Mapping:
     # of SQ_X named SQ_X1), so transformations are re-keyed by instance name. Reusable
     # transformations live at folder level.
     transformations = {
-        # A mapplet or shortcut is neither: a portless placeholder, reported as unsupported.
-        i.name: local.get(i.ref) or shared.get(i.ref) or Transformation(i.ref, i.type, [], {})
+        # Anything else (a mapplet, an unresolved shortcut) becomes a portless placeholder
+        # that the emitter reports as unsupported.
+        i.name: local.get(i.ref)
+        or shared.get(i.ref)
+        or Transformation(i.ref, i.transformation_type or i.type, [], {})
         for i in instances.values()
         if i.type not in (SOURCE_INSTANCE, TARGET_INSTANCE)
     }
@@ -244,17 +249,40 @@ def _mapping(el: ET.Element, shared: dict[str, Transformation]) -> Mapping:
     )
 
 
+# SHORTCUT OBJECTTYPE -> which kind of definition it points at
+_SHORTCUT_KINDS = {"SOURCE": "sources", "TARGET": "targets", "TRANSFORMATION": "transformations"}
+
+
 def parse(path: str) -> list[Folder]:
     root = ET.parse(path).getroot()
-    folders = []
-    for f in root.iter("FOLDER"):
-        shared = {t.get("NAME"): _transformation(t) for t in f.findall("TRANSFORMATION")}
-        folders.append(
-            Folder(
-                name=f.get("NAME"),
-                sources={s.get("NAME"): _table(s, "SOURCEFIELD") for s in f.findall("SOURCE")},
-                targets={t.get("NAME"): _table(t, "TARGETFIELD") for t in f.findall("TARGET")},
-                mappings=[_mapping(m, shared) for m in f.findall("MAPPING")],
-            )
+    elements = list(root.iter("FOLDER"))
+    defs = {
+        f.get("NAME"): {
+            "sources": {s.get("NAME"): _table(s, "SOURCEFIELD") for s in f.findall("SOURCE")},
+            "targets": {t.get("NAME"): _table(t, "TARGETFIELD") for t in f.findall("TARGET")},
+            "transformations": {
+                t.get("NAME"): _transformation(t) for t in f.findall("TRANSFORMATION")
+            },
+        }
+        for f in elements
+    }
+    # A shortcut is a folder-level alias of a definition in another (shared) folder;
+    # exporting with dependencies puts that folder in the same file. Instances name
+    # the shortcut, so it is resolved under its own name. Unresolvable ones are left out.
+    for f in elements:
+        for sc in f.findall("SHORTCUT"):
+            kind = _SHORTCUT_KINDS.get(sc.get("OBJECTTYPE"))
+            target = defs.get(sc.get("FOLDERNAME"), {}).get(kind, {}).get(sc.get("REFOBJECTNAME"))
+            if target is not None:
+                defs[f.get("NAME")][kind][sc.get("NAME")] = target
+    return [
+        Folder(
+            name=f.get("NAME"),
+            sources=defs[f.get("NAME")]["sources"],
+            targets=defs[f.get("NAME")]["targets"],
+            mappings=[
+                _mapping(m, defs[f.get("NAME")]["transformations"]) for m in f.findall("MAPPING")
+            ],
         )
-    return folders
+        for f in elements
+    ]

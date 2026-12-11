@@ -7,7 +7,7 @@ Tool: Claude Code (Opus 5.5). The full transcript is exported separately (`docs/
 ### 1. Initial prompt
 
 > Hi Calude, I've created a new GitHub repo on /var/www/infinite-lambda
-> Here's the link to a home assignment that I'd like to complete with your help: https://you.ashbyhq.com/Infinite%20Lambda/assignment/41a7a034-6aa0-423e-b4b5-35be99067205
+> Here's the link to a home assignment that I'd like to complete with your help: <assignment link, redacted: personal to the candidate>
 > In short: it's an Informatica PowerCenter to dbt converter.
 > Let's use Python for the converter since I have it installed on the host machine already.
 > Please go through the requirements, download the demo XML workflow file which is based on the Jaffle Shop demo project here: https://github.com/dbt-labs/jaffle-shop
@@ -73,6 +73,26 @@ The agent could not fetch docs.informatica.com (HTTP 403 for both the fetch tool
 
 > commit and start step 7
 
+### 13. Step 7 commit
+
+> commit step 7
+
+### 14. External review
+
+I pasted a review of the repository from a separate reviewer (converter bugs, nits, gaps against the assignment) and asked:
+
+> Check this review findings and let me know what do you think
+
+### 15. Second batch of review findings
+
+I pasted further findings (type checks, readability refactors) and asked:
+
+> Before doing the fixes, check these additional findings
+
+### 16. Fixes
+
+> go ahead, and redact the Ashby URL
+
 ## Where the agent got it wrong, and how it was caught
 
 | # | What the agent did | How it was caught | Fix |
@@ -86,6 +106,7 @@ The agent could not fetch docs.informatica.com (HTTP 403 for both the fetch tool
 | 7 | Mapped the export's Oracle `number` (precision 15, scale 0) to `decimal(15,0)`. It is an unconstrained Oracle NUMBER, which PowerCenter reads as Double; 15 is Double's default precision. `stg_orders.subtotal` and `tax_paid` were silently rounded to whole dollars, and `dbt build` was green | The agent noticed `subtotal DECIMAL(15,0)` while listing column types for the reference diff, then confirmed it in Informatica's Oracle datatype reference | `number` -> `double`; regression test added |
 | 8 | In the corrected-mapping experiment, flipped the joiner's master/detail flags but kept the downstream ORDER_ID connector on the (now master) side, so the 483 recovered orders came out with a NULL key | The diff showed 483 rows only ours and 483 only in jaffle-shop: same count, keys not matching | The swap also rewires the outgoing key connector to the detail-side port |
 | 9 | Shipped nine converter bugs the demo never exercises: `lag()` returned NULL on the first row instead of the variable's initial value (0 / '' / 1/1/0001); a counter restarting at a port value re-evaluated it on every row instead of the restart row; a distinct Sorter deduplicated only on the ports read downstream; `_alias` dropped the alias of `up.a - up.net` because it ended in `.net`; Aggregator expressions on ungrouped ports made invalid SQL; a numeric `$$PARAM` without default rendered `None`; an unknown source type wrote `None` into `_seeds.yml`; mapplets and shortcuts crashed with a `KeyError`; two target instances of one table produced two models with the same name | Final review: a correctness review (`/code-review`) and a test-gap review, run as separate agents. Two findings were raised by both | Fixed all nine, one regression test each; all nine tests fail on the pre-fix code. Demo output unchanged |
+| 10 | Six more converter bugs, plus a false README claim. (a) `ref()` was used for any source whose name some mapping writes, so a mapping reading `RAW.CUSTOMERS` and writing `DW.CUSTOMERS` produced a model that referenced itself. (b) Source Qualifier overrides were logged as warnings while the README said TODO, and a Source Qualifier with no source crashed. (c) `\|\|` chains doubled the SQL per operand (155 KB for 12). (d) `lag()`, the running sum and `row_number()` each re-sorted by the Sorter keys, so on ties a counter could skip or repeat numbers. (e) Converting into a new project crashed (no `seeds/`), and `models/` was wiped, user models included. (f) Shortcuts were not resolved, and a second (shared) folder in the export would have overwritten `_sources.yml` | An external review, then verified by the agent. Not every finding held: the reviewer said mapplet instances have `TYPE="TRANSFORMATION"`. Real exports on GitHub show `TYPE="MAPPLET"` plus `TRANSFORMATION_TYPE="Mapplet"`; the agent checked and kept its test XML. Looking at those exports also showed how shortcuts appear (a second, shared `<FOLDER>`), which turned "raise a clear error" into resolving them | All fixed with regression tests, which fail on the pre-fix code (the tie test included). Stateful windows now share one `row_number()`. Demo output and both diffs unchanged |
 
 ## Process outline
 
@@ -148,3 +169,8 @@ The agent could not fetch docs.informatica.com (HTTP 403 for both the fetch tool
     - Correctness: 9 bugs, all outside what the demo exercises (mistake #9). Fixed with a regression test each.
     - Code quality: applied the cheap ones (constants for raw strings, one tree walk instead of two, small simplifications). Left the larger refactors (splitting `expression()`, merging `translate`/`translate_node`) as they would not change behaviour.
     - Tests: the new tests cover the gaps found. Not done, and recorded in the README: the reference-diff test checks which columns diverge, not by how much; intermediate ports are not cast to their declared type.
+12. **External review.**
+    - You pasted two batches of findings from an outside review; the agent checked each against the code before agreeing, and against real PowerCenter exports on GitHub where the claim was about the XML format (mistake #10).
+    - Fixed: the six converter bugs; `SYSDATE`/`SESSSTARTTIME`; escaped parameter defaults; one datatype classifier (case-insensitive) instead of four lists.
+    - Refactored, with no behaviour change (the demo's diff reports came out byte-identical): issues carry their kind instead of a text prefix, and the translator reports them through a callback, which removed two copy-forward helpers; `expression()` split into named steps; the counter pattern matched by one function; a `Node` type for the expression tree.
+    - README trimmed, `--strict` described as it behaves, next steps added; the personal assignment link redacted from this log.

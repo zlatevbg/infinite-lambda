@@ -1,133 +1,100 @@
 # pwc2dbt: Informatica PowerCenter mapping → dbt
 
-`pwc2dbt` converts a PowerCenter mapping export (XML) into a dbt project for DuckDB. It produces one model per target table and one CTE per transformation. It is generic: nothing about the jaffle-shop demo is hard-coded. All three mappings in [the demo export](input/FLOWLINE_DEMO_JAFFLESHOP.xml) (from `infinitelambda/flowline-pwc-demo`) convert to 16 models that build green. The converted staging and core tables were then diffed column by column against [`dbt-labs/jaffle-shop`](https://github.com/dbt-labs/jaffle-shop).
+`pwc2dbt` converts a PowerCenter mapping export (XML) into dbt models for DuckDB: one model per target table, one CTE per transformation. Nothing about the jaffle-shop demo is hard-coded. All three mappings in [the demo export](input/FLOWLINE_DEMO_JAFFLESHOP.xml) (from `infinitelambda/flowline-pwc-demo`) convert to 16 models that build green, and the converted staging and core tables were diffed column by column against [`dbt-labs/jaffle-shop`](https://github.com/dbt-labs/jaffle-shop).
 
 ## How to run
 
-Requires Python 3.14 with `venv`, `git` and `make`. dbt runs from the venv; no Docker or warehouse is needed.
+Needs `python3` with `venv` (tested on 3.14; `make setup PYTHON=python3.x` to pick one), `git` and `make`. dbt runs from the venv; no Docker or warehouse.
 
 ```bash
 make setup      # .venv + pinned dbt-core 1.12.8, dbt-duckdb 1.11.1, pytest, ruff
-make convert    # XML -> dbt_project/models/** + dbt_project/conversion_report.md
+make convert    # XML -> dbt_project/models/pwc2dbt/ + dbt_project/conversion_report.md
 make reference  # clone jaffle-shop (pinned SHA), copy its raw CSVs as seeds, build it -> .work/reference.duckdb
 make build      # dbt seed + dbt build of the converted project -> .work/pwc.duckdb
 make diff       # converted vs jaffle-shop -> docs/reference-diff.md
 make corrected  # fix the mapping's bugs in a copy of the XML, convert, build, diff -> docs/reference-diff-corrected.md
-make test       # pytest (the diff tests are skipped until reference/build/corrected have run)
+make test       # pytest; the diff tests read the DuckDB files above and are skipped until they exist
 make lint
 ```
 
-To convert any other export, run `.venv/bin/python -m pwc2dbt <export.xml> --project <dbt project dir> [--strict]`. Without `--strict`, anything the converter can't translate is emitted as `null /* TODO(converter): ... */` and listed in `conversion_report.md`. With `--strict`, the conversion fails instead.
+For another export: `.venv/bin/python -m pwc2dbt <export.xml> --project <dbt project dir> [--strict]`.
+- It writes only `models/pwc2dbt/` (replaced on every run), `seeds/_pwc2dbt_seeds.yml` and `conversion_report.md`, so it can point at an existing dbt project.
+- Anything it can't translate becomes `null /* TODO(converter): ... */` and is listed in `conversion_report.md`. `--strict` still writes everything, then exits with 1 if there is any TODO or warning.
+- An export whose definitions it cannot find (e.g. a shortcut to a folder that wasn't exported) stops with an error and exit code 2.
 
-- **dbt version:** jaffle-shop requires dbt ≥ 2.0, so `make reference` runs it on 1.12.8 with `--no-version-check`. It builds cleanly.
-- **Seeds:** the raw CSVs are fetched by the script and not committed.
-- **Generated output:** the generated models and `conversion_report.md` *are* committed, so the output can be reviewed without running anything.
+The generated models and report are committed, so the output can be read without running anything. The seed CSVs are fetched, not committed. jaffle-shop requires dbt ≥ 2.0; `make reference` runs it on 1.12.8 with `--no-version-check`, and it builds cleanly.
 
-## Layout
-
-| Path | What |
-|---|---|
-| `pwc2dbt/model.py` | XML → dataclasses (sources, targets, transformations, ports, connectors, instances) |
-| `pwc2dbt/expr.py` | Informatica expression language: tokenizer, precedence-climbing parser, translation of the AST to DuckDB SQL |
-| `pwc2dbt/emit.py` | One model per target: walks the connectors upstream from the target, one CTE per instance; stateful variable ports → window functions |
-| `pwc2dbt/yaml_out.py` | `_sources.yml`, per-mapping model YAML (`not_null` tests from the targets), seed column types |
-| `dbt_project/` | Thin hand-written dbt project; `models/` is generated |
-| `scripts/` | Reference fetch, reference diff, corrected-mapping experiment |
-| `docs/` | Diff reports, [agent log](docs/agent-log.md) (prompts, agent mistakes, process) |
+Code: `pwc2dbt/model.py` (XML → dataclasses), `expr.py` (expression parser and translator), `emit.py` (one model per target), `yaml_out.py` (sources, model and seed YAML). Scripts for the reference check are in `scripts/`; reports and the [agent log](docs/agent-log.md) in `docs/`.
 
 ## What is handled
 
-- **Transformations:** Source Qualifier (single source), Expression, Filter, Sorter (including distinct and NULL ordering), Aggregator, Joiner (normal, master outer, detail outer, full outer), Router (one CTE per group, including DEFAULT), and Union (a Custom Transformation `pmuniontrans`, with ports paired through `FIELDDEPENDENCY`).
-- **Naming:** reusable instances are aliased (`TRANSFORMATION_NAME`), and Router output ports are followed through `REF_FIELD` to their input port.
-- **Ports:** inputs, outputs, variables and their evaluation order: input ports, then variable ports top-down, then outputs. Unconnected output ports take their default value.
-- **Stateful variable ports:** these read the previous row's value. Two patterns are translated over the keys of the Sorter directly upstream (honouring "Null Treated Low"):
-  - a previous-row copy becomes `lag()`;
-  - a counter, `IIF(cond, v + k, init)`, becomes a running count that restarts when `cond` is not true.
-- **Expressions:** Informatica operator precedence; `||` NULL semantics; `IIF` (including its type-dependent default when value2 is omitted); `ISNULL`; arithmetic and comparisons; `UPPER` / `LOWER` / `LTRIM` / `RTRIM` / `ABS`; aggregate functions; `TRUNC` on dates and numbers; `DATE_DIFF`; `TO_DATE` / `TO_CHAR` with the format-string mapping; mapping parameters such as `$$RUN_DATE`, which becomes the dbt var `run_date`.
-- **Aggregator expressions on ungrouped ports:** PowerCenter returns the last row's value; these become `any_value()` with a warning, or a TODO when mixed with an aggregate function.
-- **Target types:** every target column is cast to its target datatype. A bare Oracle `NUMBER` becomes `double`, `NUMBER(p,s)` becomes `decimal(p,s)`.
+- **Transformations:** Source Qualifier (one source), Expression, Filter, Sorter (including distinct and NULL ordering), Aggregator, Joiner (all four join types), Router (one CTE per group, including DEFAULT), Union (`pmuniontrans`, ports paired through `FIELDDEPENDENCY`).
+- **Ports** in PowerCenter's evaluation order (inputs, variables top-down, outputs). **Stateful variable ports**, which read the previous row: a previous-row copy becomes `lag()` and a counter `IIF(cond, v + k, init)` a running count, both over the row order of the Sorter directly upstream.
+- **Expressions:** Informatica precedence, NULL semantics of `||` and `IIF`, `ISNULL`, string and aggregate functions, `TRUNC`, `DATE_DIFF`, `TO_DATE`/`TO_CHAR` format strings, `SYSDATE`, and `$$PARAMETERS` as dbt vars.
+- **Shortcuts** to sources, targets and transformations, when the shared folder is in the same export (PowerCenter adds it when exporting with dependencies).
+- **Target types:** every target column is cast to its declared type. A bare Oracle `NUMBER` becomes `double`.
 
 ## Assumptions
 
-- **NULL handling** follows PowerCenter's default server settings: comparisons with NULL return NULL, and aggregates ignore NULLs (they are not treated as 0).
-- **Two-digit years:** PowerCenter's `TO_DATE` with `YY` puts every year in the current century, while DuckDB's `%y` pivots at 69. The converter emits DuckDB's behaviour and raises a warning. Years in the demo data are unaffected.
-- **Division by zero** is a row error in PowerCenter but `inf`/NULL in DuckDB. The converter does not translate it.
-- **One folder per export**, a single target database (DuckDB) and full refresh. Every model is materialized as `table`, and the `sources` point at the seeds in schema `raw`.
-- **Faithful translation:** the converter never fixes the mapping's logic. Suspicious logic it can detect becomes a `WARNING(converter)` in the SQL and in the report.
+- PowerCenter's default server settings: comparisons with NULL return NULL, and aggregates ignore NULLs.
+- Two-digit years follow DuckDB (pivot at 69), not PowerCenter (current century); flagged as a warning.
+- Division by zero is a row error in PowerCenter but `inf`/NULL in DuckDB; not translated.
+- One folder with mappings per export, DuckDB, full refresh, every model a `table`.
+- **Faithful translation:** the converter never fixes the mapping's logic. Suspicious logic it can detect becomes a `WARNING(converter)` in the SQL and the report.
 
 ## What is not handled
 
-These are reported as a TODO, or fail under `--strict`:
-- Lookup, Normalizer, Sequence Generator, Update Strategy, Stored Procedure, Java, Transaction Control and any other custom transformation;
-- Source Qualifier SQL override, user-defined join, source filter, pre/post SQL and `Select Distinct`;
-- a Source Qualifier with more than one source;
-- mapplets and shortcuts (emitted as a NULL-producing placeholder step);
-- functions outside the list above, e.g. `DECODE`, `SUBSTR`, `INSTR`, `ROUND`, `LPAD`, `ADD_TO_DATE`;
-- stateful variable patterns other than the two above, or with no Sorter directly upstream.
+Reported as TODO: Lookup, Normalizer, Sequence Generator, Update Strategy and other transformation types; mapplets; Source Qualifier overrides (SQL query, user-defined join, source filter, pre/post SQL, Select Distinct) and multi-source Source Qualifiers; functions outside the list above (e.g. `DECODE`, `SUBSTR`, `ROUND`, `ADD_TO_DATE`); aggregate expressions that mix aggregates with ungrouped ports; other stateful patterns, or ones without a Sorter directly upstream.
 
-Not modelled at all: sessions and workflows (including session-level overrides, connection settings and pushdown), mapplets, incremental loads and target load order, and update strategies such as upsert or delete. The ordering of rows into a stateful Expression is only traced through a Sorter *directly* upstream.
+Not reported: nested aggregates such as `MAX(COUNT(x))` produce invalid SQL. Not modelled at all: sessions and workflows (session overrides, connections, pushdown), incremental loads, target load order, update strategies.
 
 ## Where the output is most likely wrong
 
-1. **Stateful variable ports.** In PowerCenter, the previous row is whatever arrived last, which depends on partitioning and on every transformation between the Sorter and the Expression. The converter assumes the Sorter's order holds and that there is a single partition. With ties in the sort keys, `lag()` and the counter can pick a different "previous" row than a PowerCenter session would.
-2. **Type edge cases.** Intermediate ports are not cast to their declared type; only target columns are. An integer Expression port computing `V / 2` keeps its fraction where PowerCenter would convert it before an Aggregator sums it. Other edge cases include precision and rounding of `decimal` vs PowerCenter's Decimal (28 digits), Double vs high-precision mode, implicit string ↔ number ↔ date conversions in comparisons, and two-digit years.
-3. **Server-setting-dependent semantics.** If a session sets "Treat Null In Comparison Operators As" or "Aggregate treat nulls as zero", the output differs.
-4. **Anything the report lists as TODO.** It isn't the case for the demo (0 TODOs), but it will be for most real exports.
+1. **Stateful variable ports.** The converter assumes the Sorter's order reaches the Expression intact, in a single partition. Rows tied on the sort keys get one consistent order in the SQL, but not necessarily the one a PowerCenter session would see.
+2. **Types.** Intermediate ports are not cast to their declared type, only target columns: an integer port computing `V / 2` keeps its fraction where PowerCenter converts it before an Aggregator sums it. Also decimal precision and rounding vs PowerCenter's 28-digit Decimal, and implicit string/number/date conversions in comparisons.
+3. **Session settings** that change NULL semantics ("Treat Null In Comparison Operators As", "Aggregate treat nulls as zero").
+4. **Everything in the report marked TODO.** The demo has none; most real exports will.
 
 ## The demo mapping's own bugs, and how they were proven
 
-The converted models build green, but `make diff` shows 20 divergences from jaffle-shop on 60 compared columns. Every divergence has a root cause recorded in `scripts/diff_reference.py`, and a test fails on any unexplained divergence. All of them trace to the mapping, not the converter. The converter flags the ones it can detect:
+The converted models build green, but `make diff` shows 20 divergences from jaffle-shop on 60 compared columns. Each has a root cause recorded in `scripts/diff_reference.py`, and a test fails on any unexplained one. All trace to the mapping, not the converter:
 
 | # | Bug in the mapping | Effect |
 |---|---|---|
-| 1 | Dollar and cents connectors into `STG_ORDERS` and `STG_PRODUCTS` are crossed | Staging money columns are swapped; lifetime spend, item subtotals and prices come out ×100 |
-| 2 | Core recalculates dollars as `*_CENTS / 100` from those crossed columns | `orders.subtotal`/`tax_paid`/`order_total` are divided by 100 twice |
+| 1 | Dollar and cents connectors into `STG_ORDERS` and `STG_PRODUCTS` are crossed | Staging money columns swapped; lifetime spend, item subtotals and prices ×100 |
+| 2 | Core recalculates dollars as `*_CENTS / 100` from those crossed columns | `orders.subtotal`/`tax_paid`/`order_total` divided by 100 twice |
 | 3 | `JNR_ORDERS_ITEMS_AGG` is a Master Outer Join with *orders* as master | The 483 orders without items are dropped |
-| 4 | `v_PREV_CUSTOMER_ID = CUSTOMER_ID` is assigned *before* it is compared | `customer_order_number` is a global counter instead of a per-customer one (flagged) |
+| 4 | `v_PREV_CUSTOMER_ID = CUSTOMER_ID` is assigned *before* it is compared | `customer_order_number` is a global counter, not per customer (flagged) |
 | 5 | The same pattern in `EXP_MARK_FIRST_CUSTOMER` | `store_daily_kpis.unique_customers` is 0 everywhere (flagged) |
-| 6 | `IS_PERISHABLE = IIF(PERISHABLE = 'Y' OR PERISHABLE = '1', 1, 0)`, but the data holds `True`/`False` | Always 0 |
+| 6 | `IIF(PERISHABLE = 'Y' OR PERISHABLE = '1', 1, 0)`, but the data holds `True`/`False` | `is_perishable` always 0 |
 
-Other things worth knowing, which don't show up as diffs on this data:
-- the Router DEFAULT groups are unconnected, so rows matching no group (including NULLs) are dropped (flagged);
-- `TO_DATE(…, 'YY')` (flagged);
-- `JNR_SUPPLIES_PRODUCTS` is an inner join, so supplies for unknown products would be dropped;
-- the core sort keys are day-truncated, so the order of a customer's orders within one day falls back to `ORDER_ID`.
+Not visible in this data: the Router DEFAULT groups are unconnected, so rows matching no group are dropped (flagged); `TO_DATE(…, 'YY')` (flagged); `JNR_SUPPLIES_PRODUCTS` is an inner join; the core sort keys are day-truncated.
 
-**Proof** (`make corrected`): `scripts/correct_mapping.py` makes four edits to a copy of the XML: it uncrosses the connectors (#1, which also fixes #2), swaps the joiner sides (#3), reorders the two variable ports (#4) and accepts `'True'` as perishable (#6). #5 is left alone, since `store_daily_kpis` has no jaffle-shop counterpart. It then converts the copy with the *unchanged* converter and diffs again. The 20 divergences drop to 4. All 4 are on those 483 orders, where the mapping deliberately writes 0 for missing item totals and jaffle-shop writes NULL. A test asserts exactly this remainder. See [docs/reference-diff.md](docs/reference-diff.md) and [docs/reference-diff-corrected.md](docs/reference-diff-corrected.md).
+**Proof** (`make corrected`): `scripts/correct_mapping.py` edits a copy of the XML (uncrosses the connectors, which fixes #1 and #2; swaps the joiner sides; reorders the two variable ports; accepts `'True'`), converts it with the *unchanged* converter and diffs again. The 20 divergences drop to 4, all on the 483 orders without items, where the mapping deliberately writes 0 and jaffle-shop NULL. A test asserts exactly that remainder. #5 has no jaffle-shop counterpart.
 
-> The XML corresponds to `dbt-labs/jaffle-shop` (columns, `ordered_at`, supplies), not to `jaffle_shop_duckdb`, so that is the reference used.
-
-Limit of the reference check: the diff test asserts *which* columns diverge, not by how much. A new bug in a column that already diverges would pass it; the counts in `docs/reference-diff.md` show it on review. The test also reads the DuckDB files as last built, so run `make convert build diff` before `make test`.
+Limits of this check: it asserts *which* columns diverge, not by how much (the counts in `docs/reference-diff.md` show that on review), and it reads the DuckDB files as last built, so run `make convert build diff` before `make test`. The XML matches `dbt-labs/jaffle-shop`, not `jaffle_shop_duckdb`, so that is the reference.
 
 ## Tests
 
-`make test` runs these suites:
-
-| Suite | What it checks |
-|---|---|
-| `test_model.py` | The XML parser, on a synthetic fixture |
-| `test_expr.py` | The expression translator. Most tests *execute* the translated SQL in DuckDB and assert on the value, using the PDF reference's own examples where it has them. |
-| `test_emit.py` | One small mapping per transformation type, built in code, converted, run in DuckDB, with assertions on the rows. Covers the four join types, router/union, sorter distinct, the stateful patterns (the correct idiom gives a per-key sequence; the demo's ordering gives a global counter plus a warning), and that TODOs are produced. |
-| `test_reference_diff.py` | Every divergence from jaffle-shop has a listed root cause, and every listed one still reproduces. The corrected mapping leaves only the 0-vs-NULL difference. |
+`make test`: the parser (`test_model.py`); the expression translator, whose tests mostly *run* the translated SQL in DuckDB and assert on values (`test_expr.py`); one small mapping per transformation type, converted and run in DuckDB with assertions on the rows (`test_emit.py`); the command line (`test_cli.py`); and the reference diff (`test_reference_diff.py`). Every bug fixed after a review has a regression test that fails on the code before the fix.
 
 ## Where the coding agent got it wrong
 
-The agent (Claude Code, Opus 5.5) made 9 mistakes that were caught. They are listed in full, with how each was caught, in [docs/agent-log.md](docs/agent-log.md#where-the-agent-got-it-wrong-and-how-it-was-caught). The ones that mattered most:
+The agent (Claude Code, Opus 5.5) made 10 mistakes that were caught; all are in the [agent log](docs/agent-log.md#where-the-agent-got-it-wrong-and-how-it-was-caught) with how each was caught. The ones that mattered most:
 
-- **Silent data corruption with a green build.** The agent mapped the export's bare Oracle `number` (shown as precision 15, scale 0) to `decimal(15,0)`. That rounded `subtotal` and `tax_paid` to whole dollars. It was caught only because the agent listed column types while setting up the reference diff, then confirmed in Informatica's datatype reference that a bare NUMBER is read as Double.
-- **Semantics from memory.** Four expression-language details (`NULL || NULL`, `IIF`'s default, date-part aliases, two-digit years) were wrong until checked against the Transformation Language Reference PDF.
-- **A join-side fix that nulled the key.** The corrected-mapping experiment's first master/detail swap left the downstream `ORDER_ID` on the wrong side. It was caught by the diff: 483 rows only ours and 483 only in jaffle-shop.
+- **Silent data corruption with a green build.** It mapped the bare Oracle `number` (exported as precision 15, scale 0) to `decimal(15,0)`, which rounded `subtotal` and `tax_paid` to whole dollars. Caught while listing column types for the reference diff, then confirmed in Informatica's datatype reference.
+- **Semantics from memory.** Four expression-language details (`NULL || NULL`, `IIF`'s default, date-part aliases, two-digit years) were wrong until checked against the Transformation Language Reference.
+- **Bugs only independent reviews found.** Reviews run as separate agents, and then an external review, found 15 converter bugs the demo never exercises, e.g. a model that `ref()`-ed itself when a mapping reads and writes tables with the same name, counters that skipped numbers on tied sort keys, and a README claim (Source Qualifier overrides "reported as TODO") that the code did not honour.
 
-- **Bugs only an independent review found.** A correctness review and a test review, run as separate agents at the end, found 9 real converter bugs that the demo never exercises. Among them: the first row of a previous-row variable read NULL instead of the variable's initial value; a distinct Sorter deduplicated on too few columns; a mapplet crashed the converter. Each fix has a regression test, and every one of those tests fails on the pre-fix code.
-
-The general lesson: "`dbt build` is green" proved very little. Each real bug was found by comparing data against an independent reference, or by checking a claim against the vendor documentation.
+The lesson: a green `dbt build` proved very little. Each real bug was found by diffing data against an independent reference, by checking a claim against vendor documentation, or by a review that didn't share the author's assumptions.
 
 ## Prompts and process
 
-[docs/agent-log.md](docs/agent-log.md) has every prompt given to the agent verbatim, starting with the initial one, and the step-by-step process outline. The exported conversation is in `docs/transcript.md`.
+[docs/agent-log.md](docs/agent-log.md) has every prompt, starting with the initial one, and the step-by-step process. The exported conversation is in `docs/transcript.md`.
 
-In short, the process was:
-1. Profile the XML.
-2. Interview to settle scope.
-3. Write a plan and get it approved.
-4. Build in reviewed steps: scaffold, XML model, expression translator, SQL generation, stateful ports, reference diff, corrected-mapping proof, README and review. Each step was committed only after the user reviewed it.
+In short: profile the XML → interview to settle scope → approved plan → reviewed steps (scaffold, XML model, expression translator, SQL generation, stateful ports, reference diff, corrected-mapping proof, README and reviews), each committed only after review.
+
+## Next steps
+
+- **Row order through passive transformations.** Stateful ports currently need a Sorter directly upstream; tracing the order through Expressions and Filters would cover far more real mappings than new counter patterns.
+- **Other warehouses.** The hand-written parser fits Informatica's language; using sqlglot as the output layer would add Snowflake/BigQuery dialects and formatting.

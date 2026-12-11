@@ -1,9 +1,10 @@
+PYTHON ?= python3
 PY := .venv/bin/python
 
 .PHONY: setup reference convert build diff corrected test lint
 
 setup:  ## create the venv and install pinned dependencies
-	python3 -m venv .venv
+	$(PYTHON) -m venv .venv
 	.venv/bin/pip install -q -r requirements.txt
 
 reference:  ## clone jaffle-shop, copy raw CSVs as seeds, build the reference DuckDB

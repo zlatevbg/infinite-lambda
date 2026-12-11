@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .emit import Model, ident, produced_tables, source_name, sql_type
+from .emit import Model, ident, ref_only_tables, source_name, sql_type
 from .model import Folder
 
 
@@ -12,10 +12,10 @@ def _q(text: str) -> str:
 
 def sources_yml(folder: Folder) -> str:
     """Source tables that no mapping produces, grouped by owner (Oracle schema)."""
-    produced = produced_tables(folder)
+    via_ref = ref_only_tables(folder)
     by_source: dict[str, list[str]] = {}
     for table in folder.sources.values():
-        if table.name not in produced:
+        if table.name not in via_ref:
             by_source.setdefault(source_name(table), []).append(table.name.lower())
     lines = ["version: 2", "", "sources:"]
     for name, tables in sorted(by_source.items()):
@@ -45,10 +45,10 @@ def models_yml(folder: Folder, models: list[Model]) -> str:
 def seeds_yml(folder: Folder) -> str:
     """Seed column types taken from the source definitions, so local seeds are typed the
     way the Oracle source tables are (e.g. a varchar2 flag stays text)."""
-    produced = produced_tables(folder)
+    via_ref = ref_only_tables(folder)
     lines = ["version: 2", "", "seeds:"]
     for table in sorted(folder.sources.values(), key=lambda t: t.name):
-        if table.name in produced:
+        if table.name in via_ref:
             continue
         lines += [
             f"  - name: {table.name.lower()}",
