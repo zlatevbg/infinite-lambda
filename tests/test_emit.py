@@ -339,3 +339,97 @@ def test_unsupported_transformation_is_todo_but_still_runs(tmp_path):
     assert any(
         "TODO(converter): LKP: transformation type 'Lookup Procedure'" in i for i in model.issues
     )
+
+
+# --- stateful variable ports ------------------------------------------------------
+
+ORDERS = [  # (customer, order) - deliberately unsorted
+    ("b", "3"),
+    ("a", "2"),
+    ("a", "1"),
+    ("b", "4"),
+    ("b", "5"),
+]
+
+
+def _sequence_mapping(variables, with_sorter=True):
+    """SQ -> [SRT by C, O] -> EXP(variables) -> T(C, O, SEQ)."""
+    exp_ports = [_port("C", "INPUT/OUTPUT"), _port("O", "INPUT/OUTPUT")]
+    exp_ports += [_port(n, "LOCAL VARIABLE", dt, expr=e) for n, dt, e in variables]
+    exp_ports.append(_port("SEQ", "OUTPUT", "integer", expr="v_SEQ"))
+    m = (
+        Mapping()
+        .source("RAW", C=STR, O=STR)
+        .target("T", C=STR, O=STR, SEQ=NUM)
+        .t("EXP", "Expression", exp_ports)
+        .connect("EXP.C -> T.C", "EXP.O -> T.O", "EXP.SEQ -> T.SEQ")
+    )
+    if with_sorter:
+        keys = [_port(p, ISSORTKEY="YES") for p in ("C", "O")]
+        m.t("SRT", "Sorter", keys)
+        m.connect("SQ_RAW.C -> SRT.C", "SQ_RAW.O -> SRT.O", "SRT.C -> EXP.C", "SRT.O -> EXP.O")
+    else:
+        m.connect("SQ_RAW.C -> EXP.C", "SQ_RAW.O -> EXP.O")
+    return m
+
+
+def _seq(m, model):
+    return [(c, o, int(s)) for c, o, s in run(m, model, raw=ORDERS)]
+
+
+def test_previous_row_idiom_gives_a_per_key_sequence(tmp_path):
+    # comparison declared BEFORE the assignment: v_PREV still holds the previous row
+    m = _sequence_mapping(
+        [
+            ("v_SEQ", "integer", "IIF(v_PREV = C, v_SEQ + 1, 1)"),
+            ("v_PREV", "string", "C"),
+        ]
+    )
+    model = generate(tmp_path, m)["t"]
+    assert _seq(m, model) == [
+        ("a", "1", 1),
+        ("a", "2", 2),
+        ("b", "3", 1),
+        ("b", "4", 2),
+        ("b", "5", 3),
+    ]
+    assert not any("assigned C earlier" in i for i in model.issues)
+
+
+def test_assignment_before_comparison_is_a_global_counter_and_warned(tmp_path):
+    # the demo mapping's ordering: v_PREV is overwritten before it is compared
+    m = _sequence_mapping(
+        [
+            ("v_PREV", "string", "C"),
+            ("v_SEQ", "integer", "IIF(v_PREV = C, v_SEQ + 1, 1)"),
+        ]
+    )
+    model = generate(tmp_path, m)["t"]
+    assert _seq(m, model) == [
+        ("a", "1", 1),
+        ("a", "2", 2),
+        ("b", "3", 3),
+        ("b", "4", 4),
+        ("b", "5", 5),
+    ]
+    assert any("v_SEQ compares v_PREV with C" in i for i in model.issues)
+
+
+def test_counter_restarts_at_init_when_condition_is_false(tmp_path):
+    # count up on customer b rows, restart at 10 otherwise; numeric variables start at 0
+    m = _sequence_mapping([("v_SEQ", "integer", "IIF(C = 'b', v_SEQ + 1, 10)")])
+    model = generate(tmp_path, m)["t"]
+    # sorted: a1 a2 b3 b4 b5 -> 10 (restart), 10 (restart), 11, 12, 13
+    assert [s for _, _, s in _seq(m, model)] == [10, 10, 11, 12, 13]
+
+
+def test_previous_row_logic_without_a_sorter_is_todo(tmp_path):
+    m = _sequence_mapping([("v_SEQ", "integer", "IIF(1 = 1, v_SEQ + 1, 1)")], with_sorter=False)
+    model = generate(tmp_path, m)["t"]
+    assert any("needs a Sorter directly upstream" in i for i in model.issues)
+
+
+def test_unrecognised_stateful_pattern_is_todo(tmp_path):
+    m = _sequence_mapping([("v_SEQ", "integer", "v_SEQ * 2")])
+    model = generate(tmp_path, m)["t"]
+    assert any(i.startswith("TODO(converter): EXP: variable port v_SEQ") for i in model.issues)

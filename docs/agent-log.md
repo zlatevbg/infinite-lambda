@@ -57,6 +57,10 @@ The agent could not fetch docs.informatica.com (HTTP 403 for both the fetch tool
 
 > commit and start step 4
 
+### 9. Step 5
+
+> commit and start step 5
+
 ## Where the agent got it wrong, and how it was caught
 
 | # | What the agent did | How it was caught | Fix |
@@ -66,6 +70,7 @@ The agent could not fetch docs.informatica.com (HTTP 403 for both the fetch tool
 | 3 | Wrote the translator tests with `duckdb.sql(...).fetchone()` from memory. DuckDB 2.0 removed `fetchone()` on relations | 8 tests failed on the first run | `fetchall()[0][0]` |
 | 4 | Implemented part of the expression semantics from search snippets and memory. Checking against the reference PDF showed four gaps: (a) `NULL \|\| NULL` must be NULL, not `''`; (b) `IIF` without value2 returns 0 / `''` / NULL by value1's type, not always NULL; (c) date-part aliases (`HH24`, `MON`, `DDD`, `Y`, ...) were missing; (d) the 2-digit-year caveat was vague. With `YY`, PowerCenter's `TO_DATE` always uses the current century; DuckDB pivots at 69 | You supplied the reference PDF; the agent checked each assumption against it | Fixed all four; added tests that use the PDF's own examples (`DATE_DIFF` = -2100 hours, `'alpha' \|\| NULL`) |
 | 5 | First version of the emitter tests created every input table as `varchar`, and declared numeric source fields as strings. One test also gave a source and a target instance the same name, which a real export cannot do | 5 tests failed with DuckDB binder errors and a `KeyError`. The converter was fine; the test harness was wrong | Harness creates tables typed from the source definitions (as the seeds are); targets can have their own instance name |
+| 6 | First draft of the stateful-port code had two logic bugs. (a) A variable already resolved to `lag()` still counted as "not yet evaluated", which would have rejected the correct previous-row idiom. (b) The "assigned before compared" check only looked at ports physically after the variable, but PowerCenter evaluates all output ports after all variables, whatever their position. One new test also used `%` on a string column | (a) and (b): the agent's own re-read of its diff before running anything, then checking the evaluation order in Informatica's port-order docs. The test bug: a DuckDB binder error | Fixed both; the test now uses a string condition |
 
 ## Process outline
 
@@ -97,3 +102,14 @@ The agent could not fetch docs.informatica.com (HTTP 403 for both the fetch tool
    - Emitter tests build a tiny mapping per transformation type, run the generated SQL in DuckDB and assert on rows.
    - `dbt seed` + `dbt build` passed on the first run (6 seeds, 16 models).
    - The agent then compared row counts with jaffle-shop rather than stopping at "green". `orders` had 483 fewer rows: exactly the orders with no items. The cause is `JNR_ORDERS_ITEMS_AGG`, a Master Outer Join with orders as the *master*. Informatica's documented semantics keep all *detail* rows and drop unmatched master rows (checked against the Joiner docs via search, not memory), so the converter is faithful and the mapping loses those orders. The mapping's own `IIF(ISNULL(...), 0, ...)` guards on the item aggregates suggest its author expected orders without items to survive, i.e. master and detail were swapped.
+8. **Step 5, stateful variable ports.**
+   - Informatica evaluates input ports, then variable ports top-down, then output ports (Transformation Guide, "Port order"). Reading a variable before this row assigns it yields the previous row's value. Two patterns translate to window functions over the keys of the Sorter directly upstream (its NULL ordering is taken from "Null Treated Low"):
+     - previous-row copy (`v_PREV = X`, read by an earlier variable) -> `lag(X)`;
+     - counter (`IIF(cond, v + k, init)`) -> a running count that restarts whenever `cond` is not TRUE.
+   - Other stateful patterns, or no Sorter upstream, remain TODOs.
+   - Added a warning for the demo's bug: `v_X = PORT` assigned, then compared with `PORT` later in the same row, so the comparison is always TRUE.
+   - Results on the demo:
+     - `customer_order_number` is a global 1..61,465 counter (jaffle-shop: per customer);
+     - `store_daily_kpis.unique_customers` is 0 in every row.
+     - Both are faithful to the mapping as written, and both are flagged.
+   - Tests cover the correct idiom (per-customer 1,2,1,2,3), the demo's buggy ordering (1..5), restart-on-false, a missing Sorter and an unsupported pattern.

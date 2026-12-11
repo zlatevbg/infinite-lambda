@@ -197,6 +197,7 @@ exp_item_calculations as (
 srt_order_id as (
     -- sorted by order_id asc, order_item_id asc: row order only matters to stateful ports downstream
     select
+        exp_item_calculations.order_id,
         exp_item_calculations.order_item_id,
         exp_item_calculations.product_id,
         exp_item_calculations.ordered_at_day,

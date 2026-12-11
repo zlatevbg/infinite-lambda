@@ -10,7 +10,21 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from .expr import TODO, WARNING, ExprError, Translator, parse, refs
+from .expr import (
+    DATE_TYPES,
+    STRING_TYPES,
+    TODO,
+    WARNING,
+    Binary,
+    Call,
+    ExprError,
+    Lit,
+    Ref,
+    Translator,
+    parse,
+    refs,
+    walk,
+)
 from .model import Folder, Mapping, Port, Table, Transformation
 
 SOURCE_QUALIFIER = "Source Qualifier"
@@ -100,6 +114,12 @@ class _TargetBuilder:
         for c in mapping.connectors:
             if c.to_instance in nodes:
                 self.needed.setdefault(c.from_instance, set()).add(c.from_field.upper())
+        # Sorter keys are kept in the sorter's CTE: stateful ports downstream order by them.
+        for name in nodes:
+            t = mapping.transformations.get(name)
+            if t is not None and t.type == SORTER:
+                keys = {p.name.upper() for p in t.ports if p.sort_key}
+                self.needed.setdefault(name, set()).update(keys)
 
     # --- graph helpers --------------------------------------------------------------
 
@@ -197,7 +217,7 @@ class _TargetBuilder:
         if t.type == SOURCE_QUALIFIER:
             return [(self.cte(name), self.source_qualifier(name, t))]
         if t.type == EXPRESSION:
-            return [(self.cte(name), self.expression(name, t))]
+            return self.expression(name, t)
         if t.type in (FILTER, SORTER):
             return [(self.cte(name), self.filter_or_sorter(name, t))]
         if t.type == AGGREGATOR:
@@ -235,33 +255,158 @@ class _TargetBuilder:
             return f"{{{{ ref('{table.name.lower()}') }}}}"
         return f"{{{{ source('{source_name(table)}', '{table.name.lower()}') }}}}"
 
-    def expression(self, name: str, t: Transformation) -> str:
+    def expression(self, name: str, t: Transformation) -> list[tuple[str, str]]:
+        """PowerCenter evaluates variable ports top-down, once per row. Reading a variable
+        that this row has not evaluated yet (itself or a later one) yields its value from
+        the previous row. Two such patterns translate to window functions over the
+        upstream Sorter's keys; anything else stateful is a TODO."""
         env = self.inputs_env(name, t)
         tr = self.translator(name, t, env)
+        up = self.single_upstream(name, t)
         variables = [p for p in t.ports if p.is_variable]
-        # PowerCenter evaluates variable ports top-down; reading a variable that is not
-        # yet evaluated in this row (itself or a later one) yields the previous row's value.
+        asts = {v.name.upper(): _parse_or_none(v.expression) for v in variables}
+        self.warn_assigned_before_compared(name, t, variables, asts)
+
+        # 1. v_PREV = PORT, read by an earlier variable -> lag(PORT)
+        lags, lagged = [], set()
         for i, v in enumerate(variables):
-            not_yet = {w.name.upper() for w in variables[i:]}
-            try:
-                stateful = refs(parse(v.expression or "")) & not_yet
-            except ExprError:
-                stateful = set()
-            if stateful:
-                env[v.name.upper()] = tr.todo(
+            node, key = asts[v.name.upper()], v.name.upper()
+            read_earlier = any(key in _refs(asts[w.name.upper()]) for w in variables[:i])
+            if read_earlier and isinstance(node, Ref) and node.name in env:
+                order = self.order_by(name, up)
+                if order is None:
+                    continue
+                col = f"__prev_{v.name.lower()}"
+                lags.append(f"lag({env[node.name]}) over (order by {order}) as {col}")
+                env[key] = f"{up}.{col}"  # value seen by ports evaluated before v
+                lagged.add(key)
+                self.issue(
+                    name, f"{v.name} reads the previous row: lag({node.name}) ordered by {order}"
+                )
+
+        # 2. remaining variables, in order; self-referencing counters -> running window
+        counters = []
+        for i, v in enumerate(variables):
+            key, node = v.name.upper(), asts[v.name.upper()]
+            # not yet evaluated in this row, and not already resolved to lag()
+            pending = {w.name.upper() for w in variables[i:]} - lagged
+            stateful = _refs(node) & pending
+            if not stateful:
+                env[key] = f"({self.translate(name, tr, v.expression or 'null')})"
+                continue
+            counter = self.counter(name, tr, up, v, node, pending)
+            if counter is None:
+                env[key] = tr.todo(
                     f"variable port {v.name} reads the previous row's {sorted(stateful)}"
                 )
                 self.issue(name, tr.issues[-1])
             else:
-                env[v.name.upper()] = f"({self.translate(name, tr, v.expression or 'null')})"
+                counters.append(counter[0])
+                env[key] = counter[1]
+
         cols = []
         for p in self.needed_outputs(name, t):
-            if p.is_input:
-                value = env[p.name.upper()]
-            else:
-                value = self.translate(name, tr, p.expression or "null")
+            value = (
+                env[p.name.upper()]
+                if p.is_input
+                else self.translate(name, tr, p.expression or "null")
+            )
             cols.append(_alias(value, p.name))
-        return _select(cols) + f"\nfrom {self.single_upstream(name, t)}"
+
+        # Helper steps add columns to the upstream rows and are aliased back to the
+        # upstream's name, so every `upstream.column` reference keeps working.
+        ctes, source = [], up
+        for suffix, extra in (("prev", lags), ("groups", counters)):
+            if extra:
+                helper = ident(f"{name}__{suffix}")
+                ctes.append((helper, _select([f"{up}.*", *extra]) + f"\nfrom {_from(source, up)}"))
+                source = helper
+        ctes.append((self.cte(name), _select(cols) + f"\nfrom {_from(source, up)}"))
+        return ctes
+
+    def order_by(self, name: str, up: str) -> str | None:
+        """ORDER BY for previous-row semantics: the keys of the Sorter feeding this step."""
+        feeder = next((f[0] for (inst, _), f in self.feeds.items() if inst == name), None)
+        t = self.m.transformations.get(feeder) if feeder else None
+        if t is None or t.type != SORTER:
+            # ponytail: only a Sorter directly upstream is traced; order through passive
+            # steps (Expression, Filter) would need key-port tracing across connectors.
+            self.issue(name, f"{TODO}: previous-row logic needs a Sorter directly upstream")
+            return None
+        nulls_low = t.attributes.get("Null Treated Low") == "YES"
+        keys = []
+        for p in t.ports:
+            if p.sort_key:
+                direction = "desc" if p.sort_descending else "asc"
+                # NULLs sort high unless 'Null Treated Low'
+                nulls = "first" if (direction == "desc") != nulls_low else "last"
+                keys.append(f"{up}.{ident(p.name)} {direction} nulls {nulls}")
+        return ", ".join(keys)
+
+    def counter(self, name, tr, up, v: Port, node, pending) -> tuple[str, str] | None:
+        """IIF(cond, v + k, init): add k to the previous row's value while cond is TRUE,
+        otherwise restart at init. A numeric variable starts at 0 before the first row.
+        Returns (helper column, value SQL) or None if the pattern does not match."""
+        match node:
+            case Call("IIF", (cond, Binary("+", Ref(me), Lit(k)), init)) if me == v.name.upper():
+                pass
+            case _:
+                return None
+        # cond and init may only read current-row values (or lag()-resolved variables)
+        if (refs(cond) | refs(init)) & pending:
+            return None
+        if v.datatype in DATE_TYPES | STRING_TYPES:
+            return None
+        order = self.order_by(name, up)
+        if order is None:
+            return None
+        cond_sql = self.translate_node(name, tr, cond)
+        init_sql = self.translate_node(name, tr, init)
+        group = f"__restarts_{v.name.lower()}"
+        restarts = (
+            f"sum(case when coalesce({cond_sql}, false) then 0 else 1 end)"
+            f" over (order by {order} rows between unbounded preceding and current row) as {group}"
+        )
+        n = f"row_number() over (partition by {up}.{group} order by {order})"
+        value = (
+            f"(case when {up}.{group} = 0 then {k} * {n}"  # no restart yet: 0 + k * n
+            f" else {init_sql} + {k} * ({n} - 1) end)"
+        )
+        self.issue(name, f"{v.name} is a running counter: window function ordered by {order}")
+        return restarts, value
+
+    def translate_node(self, instance: str, tr: Translator, node) -> str:
+        before = len(tr.issues)
+        out = tr.sql(node)
+        for message in tr.issues[before:]:
+            self.issue(instance, message)
+        return out
+
+    def warn_assigned_before_compared(self, name, t: Transformation, variables, asts):
+        """`v_X = PORT` followed by a later port comparing v_X with PORT: v_X already holds
+        this row's PORT, so the comparison is always TRUE (for non-NULL values). The
+        previous-row idiom needs the comparison declared before the assignment."""
+        # evaluated after a variable: later variables, then every output (whatever its position)
+        outputs = [p for p in t.ports if p.is_output and not p.is_input]
+        for i, v in enumerate(variables):
+            node = asts[v.name.upper()]
+            if not isinstance(node, Ref):
+                continue
+            pair = {v.name.upper(), node.name}
+            for p in variables[i + 1 :] + outputs:
+                later = asts.get(p.name.upper()) or _parse_or_none(p.expression)
+                if any(
+                    isinstance(n, Binary)
+                    and n.op in ("=", "<>", "!=", "^=")
+                    and {getattr(n.left, "name", None), getattr(n.right, "name", None)} == pair
+                    for n in (walk(later) if later else ())
+                ):
+                    self.issue(
+                        name,
+                        f"{p.name} compares {v.name} with {node.name}, but {v.name} is assigned"
+                        f" {node.name} earlier in the same row, so the comparison never sees the"
+                        " previous row (always TRUE for non-NULL values)",
+                    )
 
     def filter_or_sorter(self, name: str, t: Transformation) -> str:
         env = self.inputs_env(name, t)
@@ -399,6 +544,23 @@ class _TargetBuilder:
         if len(ups) != 1:
             self.issue(self.target, f"expected one upstream step, found {ups or 'none'}")
         return _select(cols) + f"\nfrom {ups[0] if ups else '(select 1)'}"
+
+
+def _parse_or_none(text: str | None):
+    if not text:
+        return None
+    try:
+        return parse(text)
+    except ExprError:
+        return None  # the translator reports it where the expression is rendered
+
+
+def _refs(node) -> set[str]:
+    return refs(node) if node is not None else set()
+
+
+def _from(source: str, alias: str) -> str:
+    return source if source == alias else f"{source} as {alias}"
 
 
 def _alias(value: str, port: str) -> str:

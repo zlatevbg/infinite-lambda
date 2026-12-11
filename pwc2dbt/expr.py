@@ -60,6 +60,20 @@ class Binary:
     right: object
 
 
+def walk(node):
+    """Yield the node and all its descendants."""
+    yield node
+    match node:
+        case Call(_, args):
+            for arg in args:
+                yield from walk(arg)
+        case Unary(_, operand):
+            yield from walk(operand)
+        case Binary(_, left, right):
+            yield from walk(left)
+            yield from walk(right)
+
+
 def refs(node) -> set[str]:
     """Port names referenced anywhere in the expression."""
     match node:
