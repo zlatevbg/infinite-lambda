@@ -76,16 +76,7 @@ def walk(node):
 
 def refs(node) -> set[str]:
     """Port names referenced anywhere in the expression."""
-    match node:
-        case Ref(name):
-            return {name}
-        case Call(_, args):
-            return set().union(*map(refs, args)) if args else set()
-        case Unary(_, operand):
-            return refs(operand)
-        case Binary(_, left, right):
-            return refs(left) | refs(right)
-    return set()
+    return {n.name for n in walk(node) if isinstance(n, Ref)}
 
 
 # --- tokenizer / parser ------------------------------------------------------------
@@ -168,9 +159,7 @@ class _Parser:
             node = self.binary(0)
             self.take(")")
             return node
-        if tok[0].isdigit() or tok[0] == ".":
-            return Lit(tok)
-        if tok[0] == "'":
+        if tok[0].isdigit() or tok[0] in ".'":
             return Lit(tok)
         if tok.startswith("$$"):
             return Param(tok)
@@ -248,14 +237,8 @@ def date_format(fmt: str) -> tuple[str, list[str]]:
 
 # --- translator --------------------------------------------------------------------
 
-_AGGREGATES = {"SUM", "COUNT", "MAX", "MIN", "AVG"}
-_PASSTHROUGH = {
-    "UPPER": "upper",
-    "LOWER": "lower",
-    "LTRIM": "ltrim",
-    "RTRIM": "rtrim",
-    "ABS": "abs",
-}
+AGGREGATES = {"SUM", "COUNT", "MAX", "MIN", "AVG"}
+_PASSTHROUGH = {"UPPER", "LOWER", "LTRIM", "RTRIM", "ABS"}
 # Date-part format strings (Transformation Language Reference, "Date Format Strings").
 _DATE_PARTS = {
     **dict.fromkeys(("Y", "YY", "YYY", "YYYY", "RR"), "year"),
@@ -355,7 +338,7 @@ class Translator:
             return f'cast(\'{{{{ var("{var}", "{iso}") }}}}\' as timestamp)'
         if datatype in ("string", "nstring", "text"):
             return f'\'{{{{ var("{var}", "{default}") }}}}\''
-        return f'{{{{ var("{var}", {default or "none"}) }}}}'
+        return f'{{{{ var("{var}", "{default or "null"}") }}}}'
 
     def _call(self, name: str, args: tuple) -> str:
         n = len(args)
@@ -367,8 +350,8 @@ class Translator:
         if name == "ISNULL" and n == 1:
             return f"{self._wrap(args[0])} is null"
         if name in _PASSTHROUGH and (n == 1 or (n == 2 and name in ("LTRIM", "RTRIM"))):
-            return f"{_PASSTHROUGH[name]}({', '.join(map(self.sql, args))})"
-        if name in _AGGREGATES and n in (1, 2):
+            return f"{name.lower()}({', '.join(map(self.sql, args))})"
+        if name in AGGREGATES and n in (1, 2):
             agg = f"{name.lower()}({self.sql(args[0])})"
             return agg if n == 1 else f"{agg} filter (where {self.sql(args[1])})"
         if name == "TRUNC" and n in (1, 2):

@@ -57,5 +57,7 @@ def seeds_yml(folder: Folder) -> str:
             "      column_types:",
         ]
         for f in table.fields:
-            lines.append(f"        {ident(f.name)}: {sql_type(f.datatype, f.precision, f.scale)}")
+            # unknown type: leave it to dbt's inference rather than writing `None`
+            if (dtype := sql_type(f.datatype, f.precision, f.scale)) is not None:
+                lines.append(f"        {ident(f.name)}: {dtype}")
     return "\n".join(lines) + "\n"

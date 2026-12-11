@@ -11,6 +11,7 @@ import re
 from dataclasses import dataclass, field
 
 from .expr import (
+    AGGREGATES,
     DATE_TYPES,
     STRING_TYPES,
     TODO,
@@ -21,11 +22,12 @@ from .expr import (
     Lit,
     Ref,
     Translator,
+    Unary,
     parse,
     refs,
     walk,
 )
-from .model import Folder, Mapping, Port, Table, Transformation
+from .model import INPUT, SOURCE_INSTANCE, Folder, Mapping, Port, Table, Transformation
 
 SOURCE_QUALIFIER = "Source Qualifier"
 EXPRESSION = "Expression"
@@ -36,6 +38,10 @@ JOINER = "Joiner"
 ROUTER = "Router"
 CUSTOM = "Custom Transformation"
 UNION_MODULE = "pmuniontrans"
+YES = "YES"
+GROUP_BY = "GROUPBY"
+OUTPUT_GROUP = "OUTPUT"
+DEFAULT_GROUP = "OUTPUT/DEFAULT"
 
 JOIN_TYPES = {
     "Normal Join": "inner join",
@@ -119,10 +125,12 @@ class _TargetBuilder:
             if c.to_instance in nodes:
                 self.needed.setdefault(c.from_instance, set()).add(c.from_field.upper())
         # Sorter keys are kept in the sorter's CTE: stateful ports downstream order by them.
+        # A distinct Sorter dedups on all its ports, so it keeps all of them.
         for name in nodes:
             t = mapping.transformations.get(name)
             if t is not None and t.type == SORTER:
-                keys = {p.name.upper() for p in t.ports if p.sort_key}
+                distinct = t.attributes.get("Distinct") == YES
+                keys = {p.name.upper() for p in t.ports if p.sort_key or distinct}
                 self.needed.setdefault(name, set()).update(keys)
 
     # --- graph helpers --------------------------------------------------------------
@@ -202,7 +210,7 @@ class _TargetBuilder:
         ctes = []
         for name in self.order:
             inst = self.m.instances[name]
-            if inst.type == "SOURCE" or name == self.target:
+            if inst.type == SOURCE_INSTANCE or name == self.target:
                 continue
             t = self.m.transformations[name]
             ctes.extend(self.emit(name, t))
@@ -239,7 +247,7 @@ class _TargetBuilder:
         for attr in SQ_OVERRIDES:
             if t.attributes.get(attr, "").strip():
                 self.issue(name, f"Source Qualifier '{attr}' is not translated")
-        if t.attributes.get("Select Distinct") == "YES":
+        if t.attributes.get("Select Distinct") == YES:
             self.issue(name, "Source Qualifier 'Select Distinct' is not translated")
         if len(inst.associated_sources) != 1:
             self.issue(name, f"joins {len(inst.associated_sources)} sources; not translated")
@@ -275,13 +283,15 @@ class _TargetBuilder:
         lags, lagged = [], set()
         for i, v in enumerate(variables):
             node, key = asts[v.name.upper()], v.name.upper()
-            read_earlier = any(key in _refs(asts[w.name.upper()]) for w in variables[:i])
+            read_earlier = any(key in refs(asts[w.name.upper()]) for w in variables[:i])
             if read_earlier and isinstance(node, Ref) and node.name in env:
                 order = self.order_by(name, up)
                 if order is None:
                     continue
                 col = f"__prev_{v.name.lower()}"
-                lags.append(f"lag({env[node.name]}) over (order by {order}) as {col}")
+                # first row: the variable still holds its initial value, not NULL
+                initial = _initial_value(v.datatype)
+                lags.append(f"lag({env[node.name]}, 1, {initial}) over (order by {order}) as {col}")
                 env[key] = f"{up}.{col}"  # value seen by ports evaluated before v
                 lagged.add(key)
                 self.issue(
@@ -294,7 +304,7 @@ class _TargetBuilder:
             key, node = v.name.upper(), asts[v.name.upper()]
             # not yet evaluated in this row, and not already resolved to lag()
             pending = {w.name.upper() for w in variables[i:]} - lagged
-            stateful = _refs(node) & pending
+            stateful = refs(node) & pending
             if not stateful:
                 env[key] = f"({self.translate(name, tr, v.expression or 'null')})"
                 continue
@@ -337,7 +347,7 @@ class _TargetBuilder:
             # steps (Expression, Filter) would need key-port tracing across connectors.
             self.issue(name, f"{TODO}: previous-row logic needs a Sorter directly upstream")
             return None
-        nulls_low = t.attributes.get("Null Treated Low") == "YES"
+        nulls_low = t.attributes.get("Null Treated Low") == YES
         keys = []
         for p in t.ports:
             if p.sort_key:
@@ -371,7 +381,10 @@ class _TargetBuilder:
             f"sum(case when coalesce({cond_sql}, false) then 0 else 1 end)"
             f" over (order by {order} rows between unbounded preceding and current row) as {group}"
         )
-        n = f"row_number() over (partition by {up}.{group} order by {order})"
+        partition = f"over (partition by {up}.{group} order by {order})"
+        n = f"row_number() {partition}"
+        if refs(init):  # init is evaluated once, on the restart row
+            init_sql = f"first_value({init_sql}) {partition}"
         value = (
             f"(case when {up}.{group} = 0 then {k} * {n}"  # no restart yet: 0 + k * n
             f" else {init_sql} + {k} * ({n} - 1) end)"
@@ -415,7 +428,7 @@ class _TargetBuilder:
     def filter_or_sorter(self, name: str, t: Transformation) -> str:
         env = self.inputs_env(name, t)
         cols = [_alias(env[p.name.upper()], p.name) for p in self.needed_outputs(name, t)]
-        distinct = t.type == SORTER and t.attributes.get("Distinct") == "YES"
+        distinct = t.type == SORTER and t.attributes.get("Distinct") == YES
         sql = _select(cols, distinct) + f"\nfrom {self.single_upstream(name, t)}"
         if t.type == FILTER:
             tr = self.translator(name, t, env)
@@ -438,22 +451,39 @@ class _TargetBuilder:
         tr = self.translator(name, t, env)
         if any(p.is_variable for p in t.ports):
             self.issue(name, f"{TODO}: aggregator variable ports are not translated")
-        group_by = [p for p in t.ports if p.expression_type == "GROUPBY"]
+        group_by = [p for p in t.ports if p.expression_type == GROUP_BY]
         cols = []
         for p in self.needed_outputs(name, t):
-            if p.expression_type == "GROUPBY":
+            if p.expression_type == GROUP_BY:
                 value = env[p.name.upper()]
             elif p.is_input:
                 # Pass-through port: PowerCenter returns the value of the last row per group.
                 self.issue(name, f"{p.name} is neither grouped nor aggregated: any_value()")
                 value = f"any_value({env[p.name.upper()]})"
             else:
-                value = self.translate(name, tr, p.expression or "null")
+                value = self.aggregate_output(name, t, tr, env, p, group_by)
             cols.append(_alias(value, p.name))
         sql = _select(cols) + f"\nfrom {self.single_upstream(name, t)}"
         if group_by:
             sql += "\ngroup by " + ", ".join(env[p.name.upper()] for p in group_by)
         return sql
+
+    def aggregate_output(
+        self, name: str, t: Transformation, tr: Translator, env: dict, p: Port, group_by: list[Port]
+    ) -> str:
+        """PowerCenter allows ungrouped ports outside aggregate functions (last row's value);
+        SQL does not. Without any aggregate call they become any_value(), else a TODO."""
+        node = _parse_or_none(p.expression)
+        grouped = {g.name.upper() for g in group_by}
+        bare = _refs_outside_aggregates(node) - grouped
+        if not bare:
+            return self.translate(name, tr, p.expression or "null")
+        if any(isinstance(n, Call) and n.name in AGGREGATES for n in walk(node)):
+            self.issue(name, f"{TODO}: {p.name} mixes aggregates with ungrouped {sorted(bare)}")
+            return "null"
+        self.issue(name, f"{p.name} reads ungrouped {sorted(bare)}: any_value()")
+        wrapped = {**env, **{r: f"any_value({env[r]})" for r in bare if r in env}}
+        return self.translate(name, self.translator(name, t, wrapped), p.expression)
 
     def joiner(self, name: str, t: Transformation) -> str:
         env = self.inputs_env(name, t)
@@ -479,22 +509,22 @@ class _TargetBuilder:
         tr = self.translator(name, t, env)
         up = self.single_upstream(name, t)
         outputs = self.needed_outputs(name, t)
-        groups = [g for g in t.groups if g.type.startswith("OUTPUT")]
+        groups = [g for g in t.groups if g.type.startswith(OUTPUT_GROUP)]
         conditions = {
             g.name: self.translate(name, tr, g.expression or "TRUE")
             for g in groups
-            if g.type == "OUTPUT"
+            if g.type == OUTPUT_GROUP
         }
         ctes = []
         for g in groups:
             cols = [_alias(env[p.ref_field.upper()], p.name) for p in outputs if p.group == g.name]
             if not cols:
-                if g.type == "OUTPUT/DEFAULT":
+                if g.type == DEFAULT_GROUP:
                     self.issue(
                         name, "DEFAULT group is unconnected: rows matching no group are dropped"
                     )
                 continue
-            if g.type == "OUTPUT/DEFAULT":
+            if g.type == DEFAULT_GROUP:
                 # rows for which no group condition is TRUE (NULL counts as not TRUE)
                 where = " and ".join(f"not coalesce({c}, false)" for c in conditions.values())
             else:
@@ -511,7 +541,7 @@ class _TargetBuilder:
         outputs = self.needed_outputs(name, t)
         branches = []
         for g in t.groups:
-            if g.type != "INPUT":
+            if g.type != INPUT:
                 continue
             ports = [p for p in t.ports if p.group == g.name]
             by_output = {t.field_dependencies.get(p.name, "").upper(): p for p in ports}
@@ -528,7 +558,7 @@ class _TargetBuilder:
 
     def unsupported(self, name: str, t: Transformation) -> str:
         self.issue(name, f"{TODO}: transformation type {t.type!r} is not supported")
-        cols = [f"null as {ident(p.name)}" for p in self.needed_outputs(name, t)]
+        cols = [f"null as {ident(p)}" for p in sorted(self.needed.get(name, ()))]
         return _select(cols or ["null as unsupported"])
 
     def target_select(self, table: Table) -> str:
@@ -559,8 +589,29 @@ def _parse_or_none(text: str | None):
         return None  # the translator reports it where the expression is rendered
 
 
-def _refs(node) -> set[str]:
-    return refs(node) if node is not None else set()
+def _initial_value(datatype: str) -> str:
+    """A variable port's value before the first row (Transformation Guide, variable
+    initialization): 0 for numbers, '' for strings, 1/1/0001 for dates."""
+    if datatype in STRING_TYPES:
+        return "''"
+    if datatype in DATE_TYPES:
+        return "timestamp '0001-01-01'"
+    return "0"
+
+
+def _refs_outside_aggregates(node) -> set[str]:
+    match node:
+        case Ref(name):
+            return {name}
+        case Call(name, _) if name in AGGREGATES:
+            return set()
+        case Call(_, args):
+            return set().union(*map(_refs_outside_aggregates, args))
+        case Unary(_, operand):
+            return _refs_outside_aggregates(operand)
+        case Binary(_, left, right):
+            return _refs_outside_aggregates(left) | _refs_outside_aggregates(right)
+    return set()
 
 
 def _from(source: str, alias: str) -> str:
@@ -569,7 +620,8 @@ def _from(source: str, alias: str) -> str:
 
 def _alias(value: str, port: str) -> str:
     col = ident(port)
-    return value if value.rsplit(".", 1)[-1] == col else f"{value} as {col}"
+    bare_column = re.fullmatch(r"[\w\"]+\." + re.escape(col), value)
+    return value if bare_column else f"{value} as {col}"
 
 
 def _select(cols: list[str], distinct: bool = False) -> str:
@@ -591,8 +643,16 @@ def produced_tables(folder: Folder) -> set[str]:
 
 def build_models(folder: Folder) -> list[Model]:
     produced = produced_tables(folder)
-    return [
-        _TargetBuilder(folder, m, t.name, produced).build()
-        for m in folder.mappings
-        for t in m.targets()
-    ]
+    models, seen = [], set()
+    for m in folder.mappings:
+        for t in m.targets():
+            model = _TargetBuilder(folder, m, t.name, produced).build()
+            if model.name in seen:  # the same table loaded by two target instances
+                model.name = f"{model.name}__{t.name.lower()}"
+                model.issues.append(
+                    f"{WARNING}: {t.name}: table {model.target} is loaded by more than one"
+                    f" target instance; this flow is model {model.name}"
+                )
+            seen.add(model.name)
+            models.append(model)
+    return models

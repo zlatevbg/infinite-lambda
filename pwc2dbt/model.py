@@ -215,7 +215,8 @@ def _mapping(el: ET.Element, shared: dict[str, Transformation]) -> Mapping:
     # of SQ_X named SQ_X1), so transformations are re-keyed by instance name. Reusable
     # transformations live at folder level.
     transformations = {
-        i.name: local.get(i.ref) or shared[i.ref]
+        # A mapplet or shortcut is neither: a portless placeholder, reported as unsupported.
+        i.name: local.get(i.ref) or shared.get(i.ref) or Transformation(i.ref, i.type, [], {})
         for i in instances.values()
         if i.type not in (SOURCE_INSTANCE, TARGET_INSTANCE)
     }

@@ -238,6 +238,7 @@ def diff_table(con, table: str) -> TableDiff:
         rows = con.sql(
             f"select {', '.join('o.' + k for k in keys)}, o.{col}, {ref_sql}"
             f" from {ours} o join {ref} r on {on} where not ({cond})"
+            f" order by {', '.join('o.' + k for k in keys)}"
         ).fetchall()
         result.columns.append(ColumnDiff(col, ref_expr, len(rows), rows[0] if rows else None))
     return result

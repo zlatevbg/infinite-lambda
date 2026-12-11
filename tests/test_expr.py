@@ -216,3 +216,11 @@ def test_unknown_function_is_todo_naming_it():
 
 def test_unknown_port_is_todo():
     assert "TODO(converter): unknown port MISSING" in sql("MISSING + 1")
+
+
+def test_numeric_parameter_without_default_renders_as_null():
+    import jinja2
+
+    t = Translator(resolve=resolve, params={"$$LIMIT": ("integer", "")})
+    rendered = jinja2.Template(t.translate("$$LIMIT + 1")).render(var=lambda name, default: default)
+    assert run(rendered) is None

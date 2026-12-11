@@ -69,6 +69,10 @@ The agent could not fetch docs.informatica.com (HTTP 403 for both the fetch tool
 
 > commit and do the corrected-mapping experiment
 
+### 12. Step 7
+
+> commit and start step 7
+
 ## Where the agent got it wrong, and how it was caught
 
 | # | What the agent did | How it was caught | Fix |
@@ -81,6 +85,7 @@ The agent could not fetch docs.informatica.com (HTTP 403 for both the fetch tool
 | 6 | First draft of the stateful-port code had two logic bugs. (a) A variable already resolved to `lag()` still counted as "not yet evaluated", which would have rejected the correct previous-row idiom. (b) The "assigned before compared" check only looked at ports physically after the variable, but PowerCenter evaluates all output ports after all variables, whatever their position. One new test also used `%` on a string column | (a) and (b): the agent's own re-read of its diff before running anything, then checking the evaluation order in Informatica's port-order docs. The test bug: a DuckDB binder error | Fixed both; the test now uses a string condition |
 | 7 | Mapped the export's Oracle `number` (precision 15, scale 0) to `decimal(15,0)`. It is an unconstrained Oracle NUMBER, which PowerCenter reads as Double; 15 is Double's default precision. `stg_orders.subtotal` and `tax_paid` were silently rounded to whole dollars, and `dbt build` was green | The agent noticed `subtotal DECIMAL(15,0)` while listing column types for the reference diff, then confirmed it in Informatica's Oracle datatype reference | `number` -> `double`; regression test added |
 | 8 | In the corrected-mapping experiment, flipped the joiner's master/detail flags but kept the downstream ORDER_ID connector on the (now master) side, so the 483 recovered orders came out with a NULL key | The diff showed 483 rows only ours and 483 only in jaffle-shop: same count, keys not matching | The swap also rewires the outgoing key connector to the detail-side port |
+| 9 | Shipped nine converter bugs the demo never exercises: `lag()` returned NULL on the first row instead of the variable's initial value (0 / '' / 1/1/0001); a counter restarting at a port value re-evaluated it on every row instead of the restart row; a distinct Sorter deduplicated only on the ports read downstream; `_alias` dropped the alias of `up.a - up.net` because it ended in `.net`; Aggregator expressions on ungrouped ports made invalid SQL; a numeric `$$PARAM` without default rendered `None`; an unknown source type wrote `None` into `_seeds.yml`; mapplets and shortcuts crashed with a `KeyError`; two target instances of one table produced two models with the same name | Final review: a correctness review (`/code-review`) and a test-gap review, run as separate agents. Two findings were raised by both | Fixed all nine, one regression test each; all nine tests fail on the pre-fix code. Demo output unchanged |
 
 ## Process outline
 
@@ -138,3 +143,8 @@ The agent could not fetch docs.informatica.com (HTTP 403 for both the fetch tool
     - The four fixes: uncross the connectors, swap the joiner sides, reorder the two variable ports, accept `'True'` as perishable.
     - Result (`docs/reference-diff-corrected.md`): 20 divergences become 4, all on the 483 orders without items, where the mapping deliberately writes 0 and jaffle-shop writes NULL.
     - A pytest asserts exactly that remainder. This is the evidence that the divergences come from the mapping, not the converter.
+11. **Step 7, README and review.**
+    - Ran three reviews in parallel as separate agents: correctness (`/code-review`), code quality, and the tests themselves (do they assert behaviour or just mock/SQL text, and what wrong data would slip through).
+    - Correctness: 9 bugs, all outside what the demo exercises (mistake #9). Fixed with a regression test each.
+    - Code quality: applied the cheap ones (constants for raw strings, one tree walk instead of two, small simplifications). Left the larger refactors (splitting `expression()`, merging `translate`/`translate_node`) as they would not change behaviour.
+    - Tests: the new tests cover the gaps found. Not done, and recorded in the README: the reference-diff test checks which columns diverge, not by how much; intermediate ports are not cast to their declared type.

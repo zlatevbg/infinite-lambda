@@ -242,6 +242,39 @@ def test_aggregator_groups_and_flags_pass_through_ports(tmp_path):
     assert any("X is neither grouped nor aggregated" in i for i in model.issues)
 
 
+def _aggregator_with(expr):
+    m = (
+        Mapping()
+        .source("RAW", G=STR, V=NUM)
+        .target("T", G=STR, OUT=NUM)
+        .t(
+            "AGG",
+            "Aggregator",
+            [
+                _port("G", expr="G", EXPRESSIONTYPE="GROUPBY"),
+                _port("V", "INPUT", "decimal"),
+                _port("OUT", "OUTPUT", "decimal", expr=expr),
+            ],
+        )
+        .connect("SQ_RAW.G -> AGG.G", "SQ_RAW.V -> AGG.V", "AGG.G -> T.G", "AGG.OUT -> T.OUT")
+    )
+    return m
+
+
+def test_aggregator_expression_on_an_ungrouped_port_reads_one_row_of_the_group(tmp_path):
+    m = _aggregator_with("V * 2")
+    model = generate(tmp_path, m)["t"]
+    assert [(g, float(o)) for g, o in run(m, model, raw=[("a", "4")])] == [("a", 8)]
+    assert any("OUT reads ungrouped ['V']: any_value()" in i for i in model.issues)
+
+
+def test_aggregator_mixing_aggregate_and_ungrouped_port_is_todo(tmp_path):
+    m = _aggregator_with("SUM(V) + V")
+    model = generate(tmp_path, m)["t"]
+    assert run(m, model, raw=[("a", "4")]) == [("a", None)]
+    assert any(i.startswith("TODO(converter): AGG: OUT mixes aggregates") for i in model.issues)
+
+
 def _router_mapping(connect_default):
     groups = (
         '<GROUP NAME="INPUT" TYPE="INPUT"/>'
@@ -311,6 +344,58 @@ def test_sorter_distinct(tmp_path):
     assert run(m, generate(tmp_path, m)["t"], raw=[("a",), ("a",)]) == [("a",)]
 
 
+def test_sorter_distinct_compares_all_ports_not_only_those_read_downstream(tmp_path):
+    m = (
+        Mapping()
+        .source("RAW", ID=STR, X=STR)
+        .target("T", ID=STR)
+        .t("SRT", "Sorter", [_port("ID", ISSORTKEY="YES"), _port("X")], {"Distinct": "YES"})
+        .connect("SQ_RAW.ID -> SRT.ID", "SQ_RAW.X -> SRT.X", "SRT.ID -> T.ID")
+    )
+    rows = run(m, generate(tmp_path, m)["t"], raw=[("a", "1"), ("a", "2"), ("a", "2")])
+    assert rows == [("a",), ("a",)]
+
+
+def test_computed_port_named_like_an_upstream_column_keeps_its_alias(tmp_path):
+    # NET = A - NET_IN, where NET_IN is fed by upstream column NET: `up.a - up.net`
+    m = (
+        Mapping()
+        .source("RAW", A=NUM, NET=NUM)
+        .target("T", NET=NUM)
+        .t(
+            "EXP",
+            "Expression",
+            [
+                _port("A", "INPUT", "decimal"),
+                _port("NET_IN", "INPUT", "decimal"),
+                _port("NET", "OUTPUT", "decimal", expr="A - NET_IN"),
+            ],
+        )
+        .connect("SQ_RAW.A -> EXP.A", "SQ_RAW.NET -> EXP.NET_IN", "EXP.NET -> T.NET")
+    )
+    assert [float(n) for (n,) in run(m, generate(tmp_path, m)["t"], raw=[("10", "3")])] == [7]
+
+
+def test_same_table_loaded_by_two_target_instances_gives_two_models(tmp_path):
+    m = Mapping().source("RAW", ID=STR).target("T", "T_A", ID=STR).target("T", "T_B", ID=STR)
+    m.connect("SQ_RAW.ID -> T_A.ID", "SQ_RAW.ID -> T_B.ID")
+    models = generate(tmp_path, m)
+    assert set(models) == {"t", "t__t_b"}
+    assert any("loaded by more than one target instance" in i for i in models["t__t_b"].issues)
+
+
+def test_mapplet_instance_is_todo_not_a_crash(tmp_path):
+    m = Mapping().source("RAW", ID=STR).target("T", ID=STR)
+    m.connect("SQ_RAW.ID -> MPLT.ID", "MPLT.ID -> T.ID")
+    mapplet = '<INSTANCE NAME="MPLT" TRANSFORMATION_NAME="mplt_X" TYPE="MAPPLET"/>'
+    path = tmp_path / "m.xml"
+    path.write_text(m.xml().replace("<CONNECTOR", mapplet + "<CONNECTOR", 1))
+    (folder,) = parse(str(path))
+    (model,) = build_models(folder)
+    assert run(m, model, raw=[("a",)]) == [(None,)]
+    assert any("transformation type 'MAPPLET' is not supported" in i for i in model.issues)
+
+
 def test_source_that_another_mapping_writes_becomes_ref(tmp_path):
     # STG is both read here and written by this folder (instance STG_OUT)
     m = Mapping().source("STG", ID=STR).target("STG", "STG_OUT", ID=STR).target("T", ID=STR)
@@ -352,15 +437,15 @@ ORDERS = [  # (customer, order) - deliberately unsorted
 ]
 
 
-def _sequence_mapping(variables, with_sorter=True):
+def _sequence_mapping(variables, with_sorter=True, o_type=STR):
     """SQ -> [SRT by C, O] -> EXP(variables) -> T(C, O, SEQ)."""
     exp_ports = [_port("C", "INPUT/OUTPUT"), _port("O", "INPUT/OUTPUT")]
     exp_ports += [_port(n, "LOCAL VARIABLE", dt, expr=e) for n, dt, e in variables]
     exp_ports.append(_port("SEQ", "OUTPUT", "integer", expr="v_SEQ"))
     m = (
         Mapping()
-        .source("RAW", C=STR, O=STR)
-        .target("T", C=STR, O=STR, SEQ=NUM)
+        .source("RAW", C=STR, O=o_type)
+        .target("T", C=STR, O=o_type, SEQ=NUM)
         .t("EXP", "Expression", exp_ports)
         .connect("EXP.C -> T.C", "EXP.O -> T.O", "EXP.SEQ -> T.SEQ")
     )
@@ -421,6 +506,28 @@ def test_counter_restarts_at_init_when_condition_is_false(tmp_path):
     model = generate(tmp_path, m)["t"]
     # sorted: a1 a2 b3 b4 b5 -> 10 (restart), 10 (restart), 11, 12, 13
     assert [s for _, _, s in _seq(m, model)] == [10, 10, 11, 12, 13]
+
+
+def test_counter_restart_value_is_taken_from_the_restart_row(tmp_path):
+    # init reads a port: PowerCenter evaluates it on the restart row, then adds 1 per row
+    m = _sequence_mapping([("v_SEQ", "integer", "IIF(C = 'b', v_SEQ + 1, O)")], o_type=NUM)
+    model = generate(tmp_path, m)["t"]
+    # sorted: a1 (restart at 1), a2 (restart at 2), b3, b4, b5 -> 3, 4, 5 (not O + n)
+    assert [s for _, _, s in _seq(m, model)] == [1, 2, 3, 4, 5]
+
+
+def test_previous_row_value_on_the_first_row_is_the_initial_value(tmp_path):
+    # a string variable starts as '', so the first row's '' <> C is TRUE (not NULL)
+    m = _sequence_mapping(
+        [
+            ("v_NEW", "integer", "IIF(v_PREV <> C, 1, 0)"),
+            ("v_PREV", "string", "C"),
+            ("v_SEQ", "integer", "v_NEW"),
+        ]
+    )
+    model = generate(tmp_path, m)["t"]
+    # sorted: a1 a2 b3 b4 b5
+    assert [s for _, _, s in _seq(m, model)] == [1, 0, 1, 0, 0]
 
 
 def test_previous_row_logic_without_a_sorter_is_todo(tmp_path):
