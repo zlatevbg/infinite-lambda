@@ -433,3 +433,10 @@ def test_unrecognised_stateful_pattern_is_todo(tmp_path):
     m = _sequence_mapping([("v_SEQ", "integer", "v_SEQ * 2")])
     model = generate(tmp_path, m)["t"]
     assert any(i.startswith("TODO(converter): EXP: variable port v_SEQ") for i in model.issues)
+
+
+def test_oracle_number_without_precision_is_double_not_integer():
+    # PowerCenter exports a bare Oracle NUMBER as datatype "number", precision 15:
+    # that is Double's display precision, not NUMBER(15,0).
+    assert sql_type("number", 15, 0) == "double"
+    assert sql_type("number(p,s)", 12, 2) == "decimal(12, 2)"

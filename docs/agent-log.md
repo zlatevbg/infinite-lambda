@@ -61,6 +61,10 @@ The agent could not fetch docs.informatica.com (HTTP 403 for both the fetch tool
 
 > commit and start step 5
 
+### 10. Step 6
+
+> commit and start step 6
+
 ## Where the agent got it wrong, and how it was caught
 
 | # | What the agent did | How it was caught | Fix |
@@ -71,6 +75,7 @@ The agent could not fetch docs.informatica.com (HTTP 403 for both the fetch tool
 | 4 | Implemented part of the expression semantics from search snippets and memory. Checking against the reference PDF showed four gaps: (a) `NULL \|\| NULL` must be NULL, not `''`; (b) `IIF` without value2 returns 0 / `''` / NULL by value1's type, not always NULL; (c) date-part aliases (`HH24`, `MON`, `DDD`, `Y`, ...) were missing; (d) the 2-digit-year caveat was vague. With `YY`, PowerCenter's `TO_DATE` always uses the current century; DuckDB pivots at 69 | You supplied the reference PDF; the agent checked each assumption against it | Fixed all four; added tests that use the PDF's own examples (`DATE_DIFF` = -2100 hours, `'alpha' \|\| NULL`) |
 | 5 | First version of the emitter tests created every input table as `varchar`, and declared numeric source fields as strings. One test also gave a source and a target instance the same name, which a real export cannot do | 5 tests failed with DuckDB binder errors and a `KeyError`. The converter was fine; the test harness was wrong | Harness creates tables typed from the source definitions (as the seeds are); targets can have their own instance name |
 | 6 | First draft of the stateful-port code had two logic bugs. (a) A variable already resolved to `lag()` still counted as "not yet evaluated", which would have rejected the correct previous-row idiom. (b) The "assigned before compared" check only looked at ports physically after the variable, but PowerCenter evaluates all output ports after all variables, whatever their position. One new test also used `%` on a string column | (a) and (b): the agent's own re-read of its diff before running anything, then checking the evaluation order in Informatica's port-order docs. The test bug: a DuckDB binder error | Fixed both; the test now uses a string condition |
+| 7 | Mapped the export's Oracle `number` (precision 15, scale 0) to `decimal(15,0)`. It is an unconstrained Oracle NUMBER, which PowerCenter reads as Double; 15 is Double's default precision. `stg_orders.subtotal` and `tax_paid` were silently rounded to whole dollars, and `dbt build` was green | The agent noticed `subtotal DECIMAL(15,0)` while listing column types for the reference diff, then confirmed it in Informatica's Oracle datatype reference | `number` -> `double`; regression test added |
 
 ## Process outline
 
@@ -113,3 +118,13 @@ The agent could not fetch docs.informatica.com (HTTP 403 for both the fetch tool
      - `store_daily_kpis.unique_customers` is 0 in every row.
      - Both are faithful to the mapping as written, and both are flagged.
    - Tests cover the correct idiom (per-customer 1,2,1,2,3), the demo's buggy ordering (1..5), restart-on-false, a missing Sorter and an unsupported pattern.
+9. **Step 6, reference diff.**
+   - `scripts/diff_reference.py` (`make diff`) joins each converted staging/core table with jaffle-shop's on its key. It compares 60 columns by value: renamed columns are paired explicitly, timestamps are truncated to the day where the mapping does that, and booleans are compared as 0/1.
+   - Every mismatch must have a root cause listed in the script; `tests/test_reference_diff.py` fails on an unexplained mismatch and on a listed one that stops reproducing.
+   - 20 divergences, all traced to the mapping rather than the converter:
+     - crossed dollar/cents connectors into `STG_ORDERS` and `STG_PRODUCTS` (a new trap found by the diff), which then propagate x100 into lifetime spend and order item totals;
+     - core recalculates dollars from the crossed `*_CENTS` columns, dividing by 100 twice;
+     - the Master Outer Join side;
+     - the variable-order bug;
+     - the `'Y'/'1'` perishable flag.
+   - Every other compared column matches exactly. Report: `docs/reference-diff.md`.

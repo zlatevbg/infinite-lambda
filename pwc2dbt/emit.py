@@ -71,7 +71,11 @@ def sql_type(datatype: str, precision: int, scale: int) -> str | None:
     dt = datatype.lower()
     if dt in ("varchar2", "nvarchar2", "varchar", "char", "nchar", "string", "nstring", "text"):
         return "varchar"
-    if dt in ("number(p,s)", "number", "decimal", "numeric"):
+    if dt == "number":
+        # Oracle NUMBER without precision/scale: PowerCenter reads it as Double (the
+        # export shows Double's default precision 15, not a NUMBER(15,0) constraint).
+        return "double"
+    if dt in ("number(p,s)", "decimal", "numeric"):
         return f"decimal({min(precision, 38)}, {scale})" if precision else "double"
     if dt in ("integer", "small integer", "smallint", "int"):
         return "integer"

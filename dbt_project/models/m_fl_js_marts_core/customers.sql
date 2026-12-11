@@ -65,7 +65,7 @@ exp_customer_metrics as (
 select
     cast(exp_customer_metrics.customer_id as varchar) as customer_id,
     cast(exp_customer_metrics.customer_name as varchar) as customer_name,
-    cast(exp_customer_metrics.lifetime_orders_cl as decimal(15, 0)) as lifetime_orders,
+    cast(exp_customer_metrics.lifetime_orders_cl as double) as lifetime_orders,
     cast(exp_customer_metrics.first_order_date as timestamp) as first_order_date,
     cast(exp_customer_metrics.last_order_date as timestamp) as last_order_date,
     cast(exp_customer_metrics.lifetime_spend_cl as decimal(12, 2)) as lifetime_spend,

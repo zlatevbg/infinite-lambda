@@ -627,7 +627,7 @@ exp_rfm_segment as (
 select
     cast(exp_rfm_segment.customer_id as varchar) as customer_id,
     cast(exp_rfm_segment.customer_name as varchar) as customer_name,
-    cast(exp_rfm_segment.count_lifetime_orders as decimal(15, 0)) as count_lifetime_orders,
+    cast(exp_rfm_segment.count_lifetime_orders as double) as count_lifetime_orders,
     cast(exp_rfm_segment.first_ordered_at as timestamp) as first_ordered_at,
     cast(exp_rfm_segment.last_ordered_at as timestamp) as last_ordered_at,
     cast(exp_rfm_segment.lifetime_spend as decimal(12, 2)) as lifetime_spend_pretax,
@@ -636,12 +636,12 @@ select
     cast(exp_rfm_segment.lifetime_cogs as decimal(12, 2)) as lifetime_cogs,
     cast(exp_rfm_segment.lifetime_gross_profit as decimal(12, 2)) as lifetime_gross_profit,
     cast(exp_rfm_segment.avg_order_value as decimal(12, 2)) as avg_order_value,
-    cast(exp_rfm_segment.high_value_orders as decimal(15, 0)) as high_value_orders,
+    cast(exp_rfm_segment.high_value_orders as double) as high_value_orders,
     cast(exp_rfm_segment.customer_type as varchar) as customer_type,
-    cast(exp_rfm_segment.recency_days as decimal(15, 0)) as recency_days,
+    cast(exp_rfm_segment.recency_days as double) as recency_days,
     cast(exp_rfm_segment.r_score as decimal(1, 0)) as r_score,
     cast(exp_rfm_segment.f_score as decimal(1, 0)) as f_score,
     cast(exp_rfm_segment.m_score as decimal(1, 0)) as m_score,
-    cast(exp_rfm_segment.rfm_score as decimal(15, 0)) as rfm_score,
+    cast(exp_rfm_segment.rfm_score as double) as rfm_score,
     cast(exp_rfm_segment.rfm_segment as varchar) as rfm_segment
 from exp_rfm_segment

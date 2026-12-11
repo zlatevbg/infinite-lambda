@@ -621,8 +621,8 @@ select
     cast(fil_locs.location_name as varchar) as location_name,
     cast(fil_locs.region as varchar) as region,
     cast(fil_locs.ordered_at_day as timestamp) as ordered_at_day,
-    cast(fil_locs.orders_count as decimal(15, 0)) as orders_count,
-    cast(fil_locs.unique_customers as decimal(15, 0)) as unique_customers,
+    cast(fil_locs.orders_count as double) as orders_count,
+    cast(fil_locs.unique_customers as double) as unique_customers,
     cast(fil_locs.revenue_total as decimal(12, 2)) as revenue_total,
     cast(fil_locs.subtotal_total as decimal(12, 2)) as subtotal_total,
     cast(fil_locs.tax_total as decimal(12, 2)) as tax_total,
@@ -630,6 +630,6 @@ select
     cast(fil_locs.gross_profit_total as decimal(12, 2)) as gross_profit_total,
     cast(fil_locs.gross_margin_pct as decimal(10, 4)) as gross_margin_pct,
     cast(fil_locs.avg_order_value as decimal(12, 2)) as avg_order_value,
-    cast(fil_locs.high_value_orders as decimal(15, 0)) as high_value_orders,
+    cast(fil_locs.high_value_orders as double) as high_value_orders,
     cast(fil_locs.high_value_orders_pct as decimal(10, 4)) as high_value_orders_pct
 from fil_locs

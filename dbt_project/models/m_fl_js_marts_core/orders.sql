@@ -182,5 +182,5 @@ select
     cast(exp_customer_order_num.order_cost as decimal(12, 2)) as order_cost,
     cast(exp_customer_order_num.has_food_items as decimal(1, 0)) as has_food_items,
     cast(exp_customer_order_num.has_drink_items as decimal(1, 0)) as has_drink_items,
-    cast(exp_customer_order_num.customer_order_number as decimal(15, 0)) as customer_order_number
+    cast(exp_customer_order_num.customer_order_number as double) as customer_order_number
 from exp_customer_order_num

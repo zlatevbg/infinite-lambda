@@ -51,10 +51,10 @@ select
     cast(srt_orders.customer_id as varchar) as customer_id,
     cast(srt_orders.location_id as varchar) as location_id,
     cast(srt_orders.ordered_at_day as timestamp) as ordered_at_day,
-    cast(srt_orders.subtotal as decimal(15, 0)) as subtotal_cents,
-    cast(srt_orders.tax_paid as decimal(15, 0)) as tax_paid_cents,
+    cast(srt_orders.subtotal as double) as subtotal_cents,
+    cast(srt_orders.tax_paid as double) as tax_paid_cents,
     cast(srt_orders.order_total as decimal(12, 2)) as order_total_cents,
-    cast(srt_orders.subtotal_cents as decimal(15, 0)) as subtotal,
-    cast(srt_orders.tax_paid_cents as decimal(15, 0)) as tax_paid,
+    cast(srt_orders.subtotal_cents as double) as subtotal,
+    cast(srt_orders.tax_paid_cents as double) as tax_paid,
     cast(srt_orders.order_total_cents as decimal(12, 2)) as order_total
 from srt_orders

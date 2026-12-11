@@ -260,7 +260,7 @@ select
     cast(exp_product_metrics.product_name as varchar) as product_name,
     cast(exp_product_metrics.product_type as varchar) as product_type,
     cast(exp_product_metrics.ordered_at_day as timestamp) as ordered_at_day,
-    cast(exp_product_metrics.units_sold as decimal(15, 0)) as units_sold,
+    cast(exp_product_metrics.units_sold as double) as units_sold,
     cast(exp_product_metrics.revenue as decimal(12, 2)) as revenue,
     cast(exp_product_metrics.cogs as decimal(12, 2)) as cogs,
     cast(exp_product_metrics.gross_profit as decimal(12, 2)) as gross_profit,

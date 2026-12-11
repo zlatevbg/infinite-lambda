@@ -1,6 +1,6 @@
 PY := .venv/bin/python
 
-.PHONY: setup reference convert build test lint
+.PHONY: setup reference convert build diff test lint
 
 setup:  ## create the venv and install pinned dependencies
 	python3 -m venv .venv
@@ -17,9 +17,12 @@ convert:  ## regenerate dbt_project/models from the PowerCenter export
 build:  ## load seeds and build the converted project into .work/pwc.duckdb
 	cd dbt_project && ../.venv/bin/dbt seed --profiles-dir . && ../.venv/bin/dbt build --profiles-dir .
 
+diff:  ## compare the converted models with jaffle-shop -> docs/reference-diff.md
+	$(PY) scripts/diff_reference.py
+
 test:
 	$(PY) -m pytest -q
 
 lint:
-	.venv/bin/ruff check pwc2dbt tests
-	.venv/bin/ruff format --check pwc2dbt tests
+	.venv/bin/ruff check pwc2dbt tests scripts
+	.venv/bin/ruff format --check pwc2dbt tests scripts

@@ -22,8 +22,8 @@ seeds:
         customer: varchar
         ordered_at: timestamp
         store_id: varchar
-        subtotal: decimal(15, 0)
-        tax_paid: decimal(15, 0)
+        subtotal: double
+        tax_paid: double
         order_total: decimal(12, 2)
   - name: raw_products
     config:
@@ -32,7 +32,7 @@ seeds:
         sku: varchar
         name: varchar
         type: varchar
-        price: decimal(15, 0)
+        price: double
         description: varchar
   - name: raw_stores
     config:
@@ -48,6 +48,6 @@ seeds:
       column_types:
         id: varchar
         name: varchar
-        cost: decimal(15, 0)
+        cost: double
         perishable: varchar
         sku: varchar
