@@ -53,6 +53,10 @@ Answered through the agent's multiple-choice interview (the recommended option, 
 
 The agent could not fetch docs.informatica.com (HTTP 403 for both the fetch tool and curl), so I pasted the Operator Precedence page and supplied the PowerCenter 10.5 Transformation Language Reference PDF locally (not committed; Informatica copyright).
 
+### 8. Step 4
+
+> commit and start step 4
+
 ## Where the agent got it wrong, and how it was caught
 
 | # | What the agent did | How it was caught | Fix |
@@ -61,6 +65,7 @@ The agent could not fetch docs.informatica.com (HTTP 403 for both the fetch tool
 | 2 | Planned one shared DuckDB file for the reference and the converted project. Both need a `raw` schema (jaffle-shop hard-codes it; the XML's source owner is `RAW`), so our Oracle-typed seeds would have collided with jaffle-shop's | Agent noticed while listing the reference schemas, before it caused wrong results | Separate files: `.work/reference.duckdb` and `.work/pwc.duckdb`; the diff attaches both |
 | 3 | Wrote the translator tests with `duckdb.sql(...).fetchone()` from memory. DuckDB 2.0 removed `fetchone()` on relations | 8 tests failed on the first run | `fetchall()[0][0]` |
 | 4 | Implemented part of the expression semantics from search snippets and memory. Checking against the reference PDF showed four gaps: (a) `NULL \|\| NULL` must be NULL, not `''`; (b) `IIF` without value2 returns 0 / `''` / NULL by value1's type, not always NULL; (c) date-part aliases (`HH24`, `MON`, `DDD`, `Y`, ...) were missing; (d) the 2-digit-year caveat was vague. With `YY`, PowerCenter's `TO_DATE` always uses the current century; DuckDB pivots at 69 | You supplied the reference PDF; the agent checked each assumption against it | Fixed all four; added tests that use the PDF's own examples (`DATE_DIFF` = -2100 hours, `'alpha' \|\| NULL`) |
+| 5 | First version of the emitter tests created every input table as `varchar`, and declared numeric source fields as strings. One test also gave a source and a target instance the same name, which a real export cannot do | 5 tests failed with DuckDB binder errors and a `KeyError`. The converter was fine; the test harness was wrong | Harness creates tables typed from the source definitions (as the seeds are); targets can have their own instance name |
 
 ## Process outline
 
@@ -86,3 +91,9 @@ The agent could not fetch docs.informatica.com (HTTP 403 for both the fetch tool
    - Wrote `pwc2dbt/expr.py`: a tokenizer, a precedence-climbing parser, then the AST rendered to DuckDB SQL. Child operations are always parenthesised, so SQL's different precedence rules (e.g. NOT) can't change the meaning.
    - Most tests execute the translated SQL in DuckDB instead of comparing strings, so they check the value, not just the text.
    - Smoke run: all 189 expressions in the demo translate; the only issue raised is the expected 2-digit-year caveat.
+7. **Step 4, SQL generation.**
+   - Wrote `pwc2dbt/emit.py`: one model per target, one CTE per transformation instance. Port references are resolved through connectors, and the final select casts each column to the target column type.
+   - Wrote `pwc2dbt/yaml_out.py` (sources, models and seed column types derived from the XML) and the CLI.
+   - Emitter tests build a tiny mapping per transformation type, run the generated SQL in DuckDB and assert on rows.
+   - `dbt seed` + `dbt build` passed on the first run (6 seeds, 16 models).
+   - The agent then compared row counts with jaffle-shop rather than stopping at "green". `orders` had 483 fewer rows: exactly the orders with no items. The cause is `JNR_ORDERS_ITEMS_AGG`, a Master Outer Join with orders as the *master*. Informatica's documented semantics keep all *detail* rows and drop unmatched master rows (checked against the Joiner docs via search, not memory), so the converter is faithful and the mapping loses those orders. The mapping's own `IIF(ISNULL(...), 0, ...)` guards on the item aggregates suggest its author expected orders without items to survive, i.e. master and detail were swapped.

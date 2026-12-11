@@ -1,0 +1,102 @@
+version: 2
+
+models:
+  - name: customer_360
+    description: "Target CUSTOMER_360 of PowerCenter mapping m_FL_JS_MARTS_ENRICHED."
+    columns:
+      - name: customer_id
+      - name: customer_name
+      - name: count_lifetime_orders
+      - name: first_ordered_at
+      - name: last_ordered_at
+      - name: lifetime_spend_pretax
+      - name: lifetime_tax_paid
+      - name: lifetime_spend
+      - name: lifetime_cogs
+      - name: lifetime_gross_profit
+      - name: avg_order_value
+      - name: high_value_orders
+      - name: customer_type
+      - name: recency_days
+      - name: r_score
+      - name: f_score
+      - name: m_score
+      - name: rfm_score
+      - name: rfm_segment
+  - name: order_financials
+    description: "Target ORDER_FINANCIALS of PowerCenter mapping m_FL_JS_MARTS_ENRICHED."
+    columns:
+      - name: order_id
+      - name: customer_id
+      - name: location_id
+      - name: ordered_at_day
+      - name: order_subtotal
+      - name: order_tax_paid
+      - name: order_total
+      - name: item_lines
+      - name: item_revenue
+      - name: order_cogs
+      - name: order_gross_profit
+      - name: order_gross_margin_pct
+      - name: effective_tax_rate
+      - name: food_item_lines
+      - name: drink_item_lines
+      - name: food_share_of_lines
+      - name: drink_share_of_lines
+      - name: customer_order_number
+      - name: order_value_band
+  - name: order_item_enriched
+    description: "Target ORDER_ITEM_ENRICHED of PowerCenter mapping m_FL_JS_MARTS_ENRICHED."
+    columns:
+      - name: order_item_id
+      - name: order_id
+      - name: product_id
+      - name: customer_id
+      - name: customer_name
+      - name: location_id
+      - name: location_name
+      - name: region
+      - name: ordered_at_day
+      - name: product_name
+      - name: product_type
+      - name: product_price
+      - name: is_food_item
+      - name: is_drink_item
+      - name: item_revenue
+      - name: item_cogs
+      - name: item_gross_profit
+      - name: item_gross_margin_pct
+      - name: item_tax_estimate
+      - name: item_total_estimate
+      - name: has_perishable_supply
+  - name: product_daily_performance
+    description: "Target PRODUCT_DAILY_PERFORMANCE of PowerCenter mapping m_FL_JS_MARTS_ENRICHED."
+    columns:
+      - name: product_id
+      - name: product_name
+      - name: product_type
+      - name: ordered_at_day
+      - name: units_sold
+      - name: revenue
+      - name: cogs
+      - name: gross_profit
+      - name: margin_pct
+      - name: perishable_sales_flag
+  - name: store_daily_kpis
+    description: "Target STORE_DAILY_KPIS of PowerCenter mapping m_FL_JS_MARTS_ENRICHED."
+    columns:
+      - name: location_id
+      - name: location_name
+      - name: region
+      - name: ordered_at_day
+      - name: orders_count
+      - name: unique_customers
+      - name: revenue_total
+      - name: subtotal_total
+      - name: tax_total
+      - name: cogs_total
+      - name: gross_profit_total
+      - name: gross_margin_pct
+      - name: avg_order_value
+      - name: high_value_orders
+      - name: high_value_orders_pct

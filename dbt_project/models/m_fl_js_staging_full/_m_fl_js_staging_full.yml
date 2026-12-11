@@ -1,0 +1,55 @@
+version: 2
+
+models:
+  - name: stg_customers
+    description: "Target STG_CUSTOMERS of PowerCenter mapping m_FL_JS_STAGING_FULL."
+    columns:
+      - name: customer_id
+      - name: customer_name
+  - name: stg_locations
+    description: "Target STG_LOCATIONS of PowerCenter mapping m_FL_JS_STAGING_FULL."
+    columns:
+      - name: location_id
+      - name: location_name
+      - name: opened_date
+      - name: tax_rate
+      - name: region
+  - name: stg_orders
+    description: "Target STG_ORDERS of PowerCenter mapping m_FL_JS_STAGING_FULL."
+    columns:
+      - name: order_id
+      - name: customer_id
+      - name: location_id
+      - name: ordered_at_day
+      - name: subtotal_cents
+      - name: tax_paid_cents
+      - name: order_total_cents
+      - name: subtotal
+      - name: tax_paid
+      - name: order_total
+  - name: stg_order_items
+    description: "Target STG_ORDER_ITEMS of PowerCenter mapping m_FL_JS_STAGING_FULL."
+    columns:
+      - name: order_item_id
+      - name: order_id
+      - name: product_id
+  - name: stg_products
+    description: "Target STG_PRODUCTS of PowerCenter mapping m_FL_JS_STAGING_FULL."
+    columns:
+      - name: product_id
+      - name: product_name
+      - name: product_type
+      - name: product_price_cents
+      - name: product_price
+      - name: product_description
+      - name: is_food_item
+      - name: is_drink_item
+  - name: stg_supplies
+    description: "Target STG_SUPPLIES of PowerCenter mapping m_FL_JS_STAGING_FULL."
+    columns:
+      - name: supply_id
+      - name: supply_name
+      - name: supply_cost_cents
+      - name: supply_cost
+      - name: is_perishable
+      - name: product_id

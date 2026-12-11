@@ -1,6 +1,6 @@
 PY := .venv/bin/python
 
-.PHONY: setup reference test lint
+.PHONY: setup reference convert build test lint
 
 setup:  ## create the venv and install pinned dependencies
 	python3 -m venv .venv
@@ -8,6 +8,14 @@ setup:  ## create the venv and install pinned dependencies
 
 reference:  ## clone jaffle-shop, copy raw CSVs as seeds, build the reference DuckDB
 	./scripts/fetch_reference.sh
+
+convert:  ## regenerate dbt_project/models from the PowerCenter export
+	$(PY) -m pwc2dbt input/FLOWLINE_DEMO_JAFFLESHOP.xml --project dbt_project
+
+# Seeds are read through source(), so they are not upstream of the models in the DAG:
+# load them first.
+build:  ## load seeds and build the converted project into .work/pwc.duckdb
+	cd dbt_project && ../.venv/bin/dbt seed --profiles-dir . && ../.venv/bin/dbt build --profiles-dir .
 
 test:
 	$(PY) -m pytest -q

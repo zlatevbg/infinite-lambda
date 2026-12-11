@@ -211,7 +211,7 @@ def test_unknown_function_is_todo_naming_it():
     t = tr()
     out = t.translate("LOOKUP(A, B)")
     assert out == "null /* TODO(converter): unsupported function LOOKUP/2 */"
-    assert t.issues == ["unsupported function LOOKUP/2"]
+    assert t.issues == ["TODO(converter): unsupported function LOOKUP/2"]
 
 
 def test_unknown_port_is_todo():

@@ -16,6 +16,7 @@ from datetime import datetime
 DATE_TYPES = {"date/time", "date", "timestamp"}
 STRING_TYPES = {"string", "nstring", "text", "ntext", "varchar2", "varchar", "char", "nchar"}
 TODO = "TODO(converter)"
+WARNING = "WARNING(converter)"
 
 
 class ExprError(ValueError):
@@ -271,10 +272,11 @@ class Translator:
         try:
             return self.sql(parse(text))
         except ExprError as e:
-            return self._todo(f"cannot parse expression ({e}): {' '.join(text.split())}")
+            return self.todo(f"cannot parse expression ({e}): {' '.join(text.split())}")
 
-    def _todo(self, message: str) -> str:
-        self.issues.append(message)
+    def todo(self, message: str) -> str:
+        """Record an untranslatable construct; returns a NULL placeholder with a comment."""
+        self.issues.append(f"{TODO}: {message}")
         return f"null /* {TODO}: {message.replace('*/', '* /')} */"
 
     def type_of(self, node) -> str | None:
@@ -301,7 +303,7 @@ class Translator:
                 try:
                     return self.resolve(name)
                 except KeyError:
-                    return self._todo(f"unknown port {name}")
+                    return self.todo(f"unknown port {name}")
             case Param(name):
                 return self._param(name)
             case Unary("NOT", operand):
@@ -326,14 +328,14 @@ class Translator:
 
     def _param(self, name: str) -> str:
         if name not in self.params:
-            return self._todo(f"undeclared parameter {name}")
+            return self.todo(f"undeclared parameter {name}")
         datatype, default = self.params[name]
         var = name.removeprefix("$$").lower()
         if datatype in DATE_TYPES:
             try:
                 iso = datetime.strptime(default, "%m/%d/%Y %H:%M:%S").isoformat(sep=" ")
             except ValueError:
-                return self._todo(
+                return self.todo(
                     f"parameter {name} default {default!r} is not MM/DD/YYYY HH24:MI:SS"
                 )
             return f'cast(\'{{{{ var("{var}", "{iso}") }}}}\' as timestamp)'
@@ -361,7 +363,7 @@ class Translator:
             return self._date_diff(*args)
         if name in ("TO_DATE", "TO_CHAR") and n in (1, 2):
             return self._date_string(name, args)
-        return self._todo(f"unsupported function {name}/{n}")
+        return self.todo(f"unsupported function {name}/{n}")
 
     def _iif_default(self, value1) -> str:
         """IIF(cond, value1) returns 0 / '' / NULL on FALSE, by value1's datatype."""
@@ -388,7 +390,7 @@ class Translator:
             fmt = self._format_arg(args[1]) if len(args) == 2 else "DD"
             part = _DATE_PARTS.get((fmt or "").upper())
             if part is None or part == "second":
-                return self._todo(f"TRUNC(date) with format {fmt!r}")
+                return self.todo(f"TRUNC(date) with format {fmt!r}")
             return f"date_trunc('{part}', {value})"
         if arg_type is None:
             self.issues.append(f"TRUNC argument type unknown, assumed numeric: {value}")
@@ -399,7 +401,7 @@ class Translator:
         part = _DATE_PARTS.get(fmt)
         if part not in _PART_SECONDS:
             # Months/years are fractional in PowerCenter (e.g. 19/29 of February).
-            return self._todo(f"DATE_DIFF with format {fmt!r}")
+            return self.todo(f"DATE_DIFF with format {fmt!r}")
         # PowerCenter: date1 - date2 as a double, fractional for partial units.
         seconds = _PART_SECONDS[part]
         return f"(epoch({self.sql(date1)}) - epoch({self.sql(date2)})) / {seconds}.0"
@@ -408,15 +410,15 @@ class Translator:
         value = self.sql(args[0])
         if name == "TO_CHAR" and self.type_of(args[0]) not in DATE_TYPES:
             if len(args) == 2:
-                return self._todo("TO_CHAR(number, format)")
+                return self.todo("TO_CHAR(number, format)")
             return f"cast({value} as varchar)"
         fmt = self._format_arg(args[1]) if len(args) == 2 else DEFAULT_DATE_FORMAT
         if fmt is None:
-            return self._todo(f"{name} with a non-literal format")
+            return self.todo(f"{name} with a non-literal format")
         try:
             strf, notes = date_format(fmt)
         except ExprError as e:
-            return self._todo(f"{name}: {e}")
+            return self.todo(f"{name}: {e}")
         self.issues.extend(notes)
         func = "strftime" if name == "TO_CHAR" else "strptime"
         return f"{func}({value}, '{strf}')"

@@ -1,0 +1,53 @@
+version: 2
+
+seeds:
+  - name: raw_customers
+    config:
+      schema: raw
+      column_types:
+        id: varchar
+        name: varchar
+  - name: raw_items
+    config:
+      schema: raw
+      column_types:
+        id: varchar
+        order_id: varchar
+        sku: varchar
+  - name: raw_orders
+    config:
+      schema: raw
+      column_types:
+        id: varchar
+        customer: varchar
+        ordered_at: timestamp
+        store_id: varchar
+        subtotal: decimal(15, 0)
+        tax_paid: decimal(15, 0)
+        order_total: decimal(12, 2)
+  - name: raw_products
+    config:
+      schema: raw
+      column_types:
+        sku: varchar
+        name: varchar
+        type: varchar
+        price: decimal(15, 0)
+        description: varchar
+  - name: raw_stores
+    config:
+      schema: raw
+      column_types:
+        id: varchar
+        name: varchar
+        opened_at: timestamp
+        tax_rate: decimal(6, 4)
+  - name: raw_supplies
+    config:
+      schema: raw
+      column_types:
+        id: varchar
+        name: varchar
+        cost: decimal(15, 0)
+        perishable: varchar
+        sku: varchar
