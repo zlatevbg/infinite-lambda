@@ -45,12 +45,22 @@ Answered through the agent's multiple-choice interview (the recommended option, 
 
 > seems good, commit and start step 2
 
+### 6. Step 3
+
+> commit and start step 3
+
+### 7. Docs
+
+The agent could not fetch docs.informatica.com (HTTP 403 for both the fetch tool and curl), so I pasted the Operator Precedence page and supplied the PowerCenter 10.5 Transformation Language Reference PDF locally (not committed; Informatica copyright).
+
 ## Where the agent got it wrong, and how it was caught
 
 | # | What the agent did | How it was caught | Fix |
 |---|---|---|---|
 | 1 | Fetch script ran `dbt build` on jaffle-shop and assumed seeds load before models. jaffle-shop reads the raw tables via `source()`, so seeds are not upstream in the DAG; 6 staging models failed with "table does not exist" | Running the script | Run `dbt seed` explicitly before `dbt build` |
 | 2 | Planned one shared DuckDB file for the reference and the converted project. Both need a `raw` schema (jaffle-shop hard-codes it; the XML's source owner is `RAW`), so our Oracle-typed seeds would have collided with jaffle-shop's | Agent noticed while listing the reference schemas, before it caused wrong results | Separate files: `.work/reference.duckdb` and `.work/pwc.duckdb`; the diff attaches both |
+| 3 | Wrote the translator tests with `duckdb.sql(...).fetchone()` from memory. DuckDB 2.0 removed `fetchone()` on relations | 8 tests failed on the first run | `fetchall()[0][0]` |
+| 4 | Implemented part of the expression semantics from search snippets and memory. Checking against the reference PDF showed four gaps: (a) `NULL \|\| NULL` must be NULL, not `''`; (b) `IIF` without value2 returns 0 / `''` / NULL by value1's type, not always NULL; (c) date-part aliases (`HH24`, `MON`, `DDD`, `Y`, ...) were missing; (d) the 2-digit-year caveat was vague. With `YY`, PowerCenter's `TO_DATE` always uses the current century; DuckDB pivots at 69 | You supplied the reference PDF; the agent checked each assumption against it | Fixed all four; added tests that use the PDF's own examples (`DATE_DIFF` = -2100 hours, `'alpha' \|\| NULL`) |
 
 ## Process outline
 
@@ -66,3 +76,13 @@ Answered through the agent's multiple-choice interview (the recommended option, 
 5. **Step 2, XML model.**
    - Before writing the parser, the agent checked the exact element and attribute shapes in the export. This changed the plan: Union ports are paired through `FIELDDEPENDENCY` (explicit input->output), not by position, and Router output ports carry `REF_FIELD`.
    - Wrote `pwc2dbt/model.py` (stdlib `ElementTree` -> dataclasses), with tests on a synthetic XML fixture plus sanity checks on the demo export.
+6. **Step 3, expression translator.**
+   - The agent tried to read Informatica's language reference for operator precedence, IIF, DATE_DIFF, date formats and `||`. docs.informatica.com returns 403 to automated fetches, so it fell back to web-search snippets of the same pages. These confirmed:
+     - precedence: unary/NOT > `* / %` > `+ -` > `||` > comparisons > AND > OR, left to right;
+     - IIF without value2 returns 0 / '' / NULL depending on type;
+     - DATE_DIFF returns date1 - date2 as a double.
+   - Not confirmed at first: the relative order of `=`/`<>` vs `<`/`>`. The pasted page and the PDF later confirmed the parser's order: `<`/`>` above `=`/`<>`.
+   - Doc-verified semantics that remain as runtime assumptions (PowerCenter server settings): comparisons with NULL return NULL (the default "Treat Null In Comparison Operators As"); aggregates treat NULL as NULL, not 0; division by zero is a row error in PowerCenter but `inf` in DuckDB.
+   - Wrote `pwc2dbt/expr.py`: a tokenizer, a precedence-climbing parser, then the AST rendered to DuckDB SQL. Child operations are always parenthesised, so SQL's different precedence rules (e.g. NOT) can't change the meaning.
+   - Most tests execute the translated SQL in DuckDB instead of comparing strings, so they check the value, not just the text.
+   - Smoke run: all 189 expressions in the demo translate; the only issue raised is the expected 2-digit-year caveat.
