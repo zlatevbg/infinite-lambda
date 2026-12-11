@@ -263,3 +263,9 @@ def test_datatype_family_ignores_letter_case():
 def test_session_time_variables_are_the_current_timestamp():
     assert sql("SYSDATE") == "current_timestamp"
     assert sql("SESSSTARTTIME") == "current_timestamp"
+
+
+def test_literal_with_jinja_delimiters_keeps_its_value_after_dbt_renders_it():
+    text = "'{{ a }} {% b %} {# c #}'"
+    rendered = jinja2.Environment().from_string(sql(text)).render()
+    assert run(rendered) == "{{ a }} {% b %} {# c #}"

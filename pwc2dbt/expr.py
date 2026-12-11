@@ -320,27 +320,46 @@ class Translator:
     def todo(self, message: str) -> str:
         """Record an untranslatable construct; returns a NULL placeholder with a comment."""
         self.report(TODO, message)
-        return f"null /* {TODO}: {message.replace('*/', '* /')} */"
+        # a comment closer would end the comment; a Jinja opener breaks dbt's compile
+        safe = message.replace("*/", "* /").replace("{", "{ ")
+        return f"null /* {TODO}: {safe} */"
 
     def type_of(self, node: Node) -> str | None:
         """STRING / NUMBER / DATE of an expression, when it can be told."""
         match node:
+            case Ref(name) if name in _BUILTINS:
+                return DATE
             case Ref(name):
                 return type_family(self.datatype(name))
             case Param(name) if name in self.params:
                 return type_family(self.params[name][0])
             case Lit(text) if text.startswith("'"):
                 return STRING
-            case Lit(text) if text[0].isdigit() or text[0] == ".":
+            case Lit():
+                return NUMBER if _is_number(node) else None
+            case Unary("-" | "+"):
+                return NUMBER
+            case Binary("||"):
+                return STRING
+            case Binary("+" | "-" | "*" | "/" | "%"):
                 return NUMBER
             case Call("TO_DATE", _):
                 return DATE
-            case Call("TRUNC", (arg, *_)) if self.type_of(arg) == DATE:
-                return DATE
+            case Call("TO_CHAR", _) | Call("UPPER" | "LOWER" | "LTRIM" | "RTRIM", _):
+                return STRING
+            case Call("SUM" | "AVG" | "COUNT" | "DATE_DIFF" | "ABS", _):
+                return NUMBER
+            case Call("TRUNC" | "MIN" | "MAX", (arg, *_)):
+                return self.type_of(arg) or (NUMBER if node.name == "TRUNC" else None)
+            case Call("IIF", (_, *values)):
+                return next((f for v in values if (f := self.type_of(v))), None)
         return None
 
     def sql(self, node: Node) -> str:
         match node:
+            case Lit(text) if "{" in text:
+                # dbt renders the model with Jinja: never let a literal open {{, {% or {#
+                return "(" + text.replace("{", "{' || '") + ")"
             case Lit(text):
                 return text
             case Ref(name) if name in _BUILTINS:
@@ -410,6 +429,9 @@ class Translator:
         if name in _PASSTHROUGH and (n == 1 or (n == 2 and name in ("LTRIM", "RTRIM"))):
             return f"{name.lower()}({', '.join(map(self.sql, args))})"
         if name in AGGREGATES and n in (1, 2):
+            if any(isinstance(c, Call) and c.name in AGGREGATES for a in args for c in walk(a)):
+                # PowerCenter aggregates per group, then the outer function over the groups
+                return self.todo(f"nested aggregate in {name}")
             agg = f"{name.lower()}({self.sql(args[0])})"
             return agg if n == 1 else f"{agg} filter (where {self.sql(args[1])})"
         if name == "TRUNC" and n in (1, 2):
@@ -443,6 +465,8 @@ class Translator:
             if part is None or part == "second":
                 return self.todo(f"TRUNC(date) with format {fmt!r}")
             return f"date_trunc('{part}', {value})"
+        if len(args) == 2 and not _is_number(args[1]):
+            return self.todo("TRUNC(number, precision) with a non-literal precision")
         if arg_type is None:
             self.warn(f"TRUNC argument type unknown, assumed numeric: {value}")
         return f"trunc({', '.join([value, *map(self.sql, args[1:])])})"
@@ -474,6 +498,15 @@ class Translator:
             self.warn(note)
         func = "strftime" if name == "TO_CHAR" else "strptime"
         return f"{func}({value}, '{strf}')"
+
+
+def _is_number(node: Node) -> bool:
+    match node:
+        case Lit(text):
+            return text[0].isdigit() or text[0] == "."
+        case Unary("-" | "+", operand):
+            return _is_number(operand)
+    return False
 
 
 def _concat_operands(node: Node) -> list[Node]:

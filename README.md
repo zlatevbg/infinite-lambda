@@ -50,9 +50,9 @@ Code: `pwc2dbt/model.py` (XML → dataclasses), `expr.py` (expression parser and
 
 ## What is not handled
 
-Reported as TODO: Lookup, Normalizer, Sequence Generator, Update Strategy and other transformation types; mapplets; Source Qualifier overrides (SQL query, user-defined join, source filter, pre/post SQL, Select Distinct) and multi-source Source Qualifiers; functions outside the list above (e.g. `DECODE`, `SUBSTR`, `ROUND`, `ADD_TO_DATE`); aggregate expressions that mix aggregates with ungrouped ports; other stateful patterns, or ones without a Sorter directly upstream.
+Reported as TODO: Lookup, Normalizer, Sequence Generator, Update Strategy and other transformation types; mapplets; Source Qualifier overrides (SQL query, user-defined join, source filter, pre/post SQL, Select Distinct) and multi-source Source Qualifiers; functions outside the list above (e.g. `DECODE`, `SUBSTR`, `ROUND`, `ADD_TO_DATE`); aggregate expressions that mix aggregates with ungrouped ports; nested aggregates such as `MAX(COUNT(x))`; `TRUNC(number, precision)` with a non-literal precision; other stateful patterns, or ones without a Sorter directly upstream.
 
-Not reported: nested aggregates such as `MAX(COUNT(x))` produce invalid SQL. Not modelled at all: workflows, connections, pushdown, target load order and the contents of parameter files.
+A TODO is a `null` placeholder, which can still fail to bind where it feeds an overloaded function (e.g. `date_trunc`). Not modelled at all: workflows, connections, pushdown, target load order and the contents of parameter files.
 
 ## Where the output is most likely wrong
 
@@ -82,15 +82,15 @@ Limits of this check: it asserts *which* columns diverge, not by how much (the c
 
 ## Tests
 
-`make test`: the parser (`test_model.py`); the expression translator, whose tests mostly *run* the translated SQL in DuckDB and assert on values (`test_expr.py`); one small mapping per transformation type, converted and run in DuckDB with assertions on the rows (`test_emit.py`); the command line (`test_cli.py`); and the reference diff (`test_reference_diff.py`). Every bug fixed after a review has a regression test that fails on the code before the fix.
+`make test`: the parser (`test_model.py`); the expression translator, whose tests mostly *run* the translated SQL in DuckDB and assert on values (`test_expr.py`); one small mapping per transformation type, converted and run in DuckDB with assertions on the rows (`test_emit.py`); the command line (`test_cli.py`); the reference diff (`test_reference_diff.py`); and a fuzzer (`test_fuzz_expr.py`, Hypothesis): random well-typed Informatica expressions, row-level and in an Aggregator, must translate without raising, render as Jinja as dbt compiles them, and bind in DuckDB (`EXPLAIN`) unless they contain a TODO. It found four bugs, kept as fixed examples. Every bug fixed after a review has a regression test that fails on the code before the fix.
 
 ## Where the coding agent got it wrong
 
-The agent (Claude Code, Opus 5.5) made 15 mistakes that were caught; all are in the [agent log](docs/agent-log.md#where-the-agent-got-it-wrong-and-how-it-was-caught) with how each was caught. The ones that mattered most:
+The agent (Claude Code, Opus 5.5) made 16 mistakes that were caught; all are in the [agent log](docs/agent-log.md#where-the-agent-got-it-wrong-and-how-it-was-caught) with how each was caught. The ones that mattered most:
 
 - **Silent data corruption with a green build.** It mapped the bare Oracle `number` (exported as precision 15, scale 0) to `decimal(15,0)`, which rounded `subtotal` and `tax_paid` to whole dollars. Caught while listing column types for the reference diff, then confirmed in Informatica's datatype reference.
 - **Semantics from memory.** Four expression-language details (`NULL || NULL`, `IIF`'s default, date-part aliases, two-digit years) were wrong until checked against the Transformation Language Reference.
-- **Bugs only independent reviews found.** Reviews run as separate agents, and then an external review, found 21 converter bugs the demo never exercises, e.g. a model that `ref()`-ed itself when a mapping reads and writes tables with the same name, counters that skipped numbers on tied sort keys, and a README claim (Source Qualifier overrides "reported as TODO") that the code did not honour.
+- **Bugs only independent reviews found.** Reviews run as separate agents, and then an external review, found 21 converter bugs the demo never exercises (and a fuzzer four more), e.g. a model that `ref()`-ed itself when a mapping reads and writes tables with the same name, counters that skipped numbers on tied sort keys, and a README claim (Source Qualifier overrides "reported as TODO") that the code did not honour.
 
 The lesson: a green `dbt build` proved very little. Each real bug was found by diffing data against an independent reference, by checking a claim against vendor documentation, or by a review that didn't share the author's assumptions.
 

@@ -8,3 +8,4 @@ dbt_project/dbt_packages/
 dbt_project/seeds/*.csv
 logs/
 dbt_project/.user.yml
+.hypothesis/

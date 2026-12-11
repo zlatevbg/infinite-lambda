@@ -119,6 +119,12 @@ While the agent worked, I pasted: variable ports are pasted into every reader (e
 
 > I'll post more findings for you to check, fix whatever is really needed and I'll tell you when to commit. Here are some more findings: Make the reference test check fresh data. [...] Add a make check target that runs convert → build → diff → test, so the test can't pass on stale data.
 
+### 22. Fuzzing and mutation testing
+
+> To improve regressions what do you think if we fuzz the expression translator with `hypothesis`: generate random expressions and check that the output is either valid DuckDB (EXPLAIN succeeds) or contains a TODO. It must never crash and never produce invalid SQL silently. This would have caught the known nested-aggregate case and others like it. Also we can run mutation testing with `mutmut` on `expr.py` and `emit.py`. [...]
+
+> commit this, then start with the hypothesis fuzzer
+
 ## Where the agent got it wrong, and how it was caught
 
 | # | What the agent did | How it was caught | Fix |
@@ -138,6 +144,7 @@ While the agent worked, I pasted: variable ports are pasted into every reader (e
 | 13 | Linked tables across mappings by name only, so a reader of `RAW.CUSTOMERS` would get the model of a mapping writing `DW.CUSTOMERS`; a table written by two models was silently linked to one; generated model names could shadow the project's own | Review finding | Schema taken from the session's Table Name Prefix or the target's `TRUNCATE TABLE schema.table` Pre SQL and matched against the source owner (all demo links match on schema); name-only links warn; several writers is a TODO; the CLI stops on a model-name clash |
 | 14 | Pasted each variable port's SQL into every reader, so `v2 = v1 + v1, v3 = v2 + v2` grew exponentially; covered only literal-step counters, not running sums or carry-forward; an Aggregator without group-by returned one row for no input | Review finding; the agent checked the empty-input case in the Transformation Guide ("returns one row for all input rows … the last row received") and Informatica forum threads | Variables computed once in helper steps; one restart-group window for counters, running sums and carry-forward with PowerCenter's NULL rules; `having count(*) > 0`. Six tests, all failing on the old code |
 | 15 | The reference test read whatever DuckDB file was last built, so it could pass on stale data | Review finding | The test fails when a DuckDB file is older than the converter or the XML; `make check` rebuilds everything first |
+| 16 | Four translator bugs no test or review had found: `TRUNC(x, port)` (DuckDB needs a constant precision); `TRUNC(SYSDATE)` or `TRUNC(IIF(…, date, date))` truncated as numbers, because `type_of` knew few constructs; nested aggregates emitted as invalid SQL; a string literal or TODO comment containing `{{`, `{%` or `{#` broke dbt's Jinja compile of the whole project | Hypothesis fuzzer, typed expressions checked with Jinja rendering and DuckDB `EXPLAIN` | TODO for the first and third; `type_of` covers every translated construct; literals split around `{`, TODO comments space it out. Each is a fixed example in the fuzzer, failing on the old code |
 
 ## Process outline
 
@@ -215,3 +222,4 @@ While the agent worked, I pasted: variable ports are pasted into every reader (e
     - Links: by schema and name where the schema can be recovered, which it can for every demo target (their truncate Pre SQL names it).
     - Demo diff reports unchanged.
 15. **Variables, stateful patterns, empty aggregates, fresh reference data.** All fixed with tests that fail on the old code; `make check` runs the whole chain. Demo diff reports unchanged.
+16. **Fuzzer.** A typed Hypothesis generator over the translator's functions and operators, plus arbitrary text for the parser. The property was relaxed from "always binds" to "binds unless it contains a TODO" (the user's), after the fuzzer showed an untyped `null` placeholder fails inside overloaded functions; Jinja rendering stays strict, since a broken template fails the whole dbt project.
