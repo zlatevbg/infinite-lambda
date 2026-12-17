@@ -19,7 +19,7 @@ make lint
 ```
 
 For another export: `.venv/bin/python -m pwc2dbt <export.xml> --project <dbt project dir> [--strict]`.
-- It writes only `models/pwc2dbt/` (replaced on every run), `seeds/_pwc2dbt_seeds.yml` and `conversion_report.md`, so it can point at an existing dbt project.
+- It writes only `models/pwc2dbt/` (replaced on every run), `seeds/_pwc2dbt_seeds.yml`, `conversion_report.md` and `fivetran_connectors.md` (the Fivetran connectors the external sources need, by run-time connection), so it can point at an existing dbt project.
 - Anything it can't translate becomes `null /* TODO(converter): ... */` and is listed in `conversion_report.md`. `--strict` still writes everything, then exits with 1 if there is any TODO or warning.
 - An export whose definitions it cannot find (e.g. a shortcut to a folder that wasn't exported) stops with an error and exit code 2.
 

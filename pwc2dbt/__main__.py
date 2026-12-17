@@ -7,6 +7,7 @@ import shutil
 import sys
 from pathlib import Path
 
+from . import fivetran
 from .emit import ConversionError, Model, build_models
 from .model import parse
 from .yaml_out import models_yml, seeds_yml, sources_yml
@@ -73,6 +74,7 @@ def main(argv: list[str] | None = None) -> int:
         for m in mine:
             (out / f"{m.name}.sql").write_text(m.sql)
     (args.project / "conversion_report.md").write_text(report(models))
+    (args.project / "fivetran_connectors.md").write_text(fivetran.report(folder))
 
     issues = sum(len(m.issues) for m in models)
     todos = sum(m.todos for m in models)

@@ -1,7 +1,7 @@
 """PowerCenter XML export -> plain dataclasses.
 
-Only what the converter reads is modelled; everything else in the export (sessions,
-workflows, partitions, cache sizes) is ignored.
+Only what the converter and the Fivetran report read is modelled; everything else in the
+export (workflow order, partitions, cache sizes) is ignored.
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ class Field:
     precision: int
     scale: int
     nullable: bool
+    primary_key: bool = False
 
 
 @dataclass
@@ -142,6 +143,16 @@ class Mapping:
         return [i for i in self.instances.values() if i.type == TARGET_INSTANCE]
 
 
+@dataclass(frozen=True)
+class Connection:
+    """A relational connection object, by name: its host and user are not in the export.
+    `variable` is set when the name is resolved from a parameter file at run time."""
+
+    name: str
+    subtype: str  # e.g. Oracle
+    variable: str = ""
+
+
 @dataclass
 class Session:
     """A session runs one mapping. Its attributes (e.g. 'Parameter Filename') and the
@@ -152,6 +163,9 @@ class Session:
     mapping: str
     attributes: dict[str, str]
     overrides: dict[str, dict[str, str]]  # instance name -> {attribute: value}
+    # Source Qualifier instance -> the connections it reads through when the session runs:
+    # one per workflow task instance running the session, else the session's own.
+    readers: dict[str, list[Connection]] = field(default_factory=dict)
 
 
 @dataclass
@@ -178,6 +192,7 @@ def _table(el: ET.Element, field_tag: str) -> Table:
                 precision=_int(f.get("PRECISION")),
                 scale=_int(f.get("SCALE")),
                 nullable=f.get("NULLABLE") != "NOTNULL",
+                primary_key="PRIMARY" in f.get("KEYTYPE", ""),
             )
             for f in el.findall(field_tag)
         ],
@@ -202,7 +217,46 @@ def _session(el: ET.Element) -> Session:
         mapping=el.get("MAPPINGNAME"),
         attributes=_attributes(el, "ATTRIBUTE"),
         overrides=overrides,
+        readers={sq: [c] for sq, c in _readers(el).items()},
     )
+
+
+def _readers(el: ET.Element) -> dict[str, Connection]:
+    """Source Qualifier instance -> reader connection, from a SESSION or TASKINSTANCE.
+    READER extensions without a connection only link a source to its Source Qualifier."""
+    out = {}
+    for ext in el.findall("SESSIONEXTENSION"):
+        ref = ext.find("CONNECTIONREFERENCE")
+        if ext.get("TYPE") == "READER" and ref is not None:
+            out[ext.get("SINSTANCENAME")] = Connection(
+                ref.get("CONNECTIONNAME", ""),
+                ref.get("CONNECTIONSUBTYPE", ""),
+                ref.get("VARIABLE", ""),
+            )
+    return out
+
+
+def _sessions(folder: ET.Element) -> list[Session]:
+    """A workflow runs a reusable session through a task instance, which can override its
+    connections. Each run reads through the session's connections with that run's
+    overrides; a reusable session that no workflow runs keeps its own."""
+    # reusable sessions sit in the folder, non-reusable ones inside a workflow
+    sessions = [_session(s) for s in folder.iter("SESSION")]
+    reusable = {s.get("NAME") for s in folder.findall("SESSION") if s.get("REUSABLE") == "YES"}
+    runs: dict[str, list[dict[str, Connection]]] = {}
+    for ti in folder.iter("TASKINSTANCE"):
+        if ti.get("TASKTYPE") == "Session" and ti.get("TASKNAME") in reusable:
+            runs.setdefault(ti.get("TASKNAME"), []).append(_readers(ti))
+    for s in sessions:
+        if s.name not in runs:
+            continue
+        defaults = {sq: conns[0] for sq, conns in s.readers.items()}
+        merged: dict[str, list[Connection]] = {}
+        for overrides in runs[s.name]:
+            for sq, conn in (defaults | overrides).items():
+                merged.setdefault(sq, []).append(conn)  # duplicates: the report dedupes
+        s.readers = merged
+    return sessions
 
 
 def _transformation(el: ET.Element) -> Transformation:
@@ -319,8 +373,7 @@ def parse(path: str) -> list[Folder]:
             mappings=[
                 _mapping(m, defs[f.get("NAME")]["transformations"]) for m in f.findall("MAPPING")
             ],
-            # reusable sessions sit in the folder, non-reusable ones inside a workflow
-            sessions=[_session(s) for s in f.iter("SESSION")],
+            sessions=_sessions(f),
         )
         for f in elements
     ]
